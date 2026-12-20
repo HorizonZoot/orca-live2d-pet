@@ -214,8 +214,8 @@
           mm.stopAllMotions();
         }
         const isSingingClip = /^working$/i.test(found.group);
-        this.focusSuppressed = isSingingClip;
-        if (isSingingClip) {
+        this.focusSuppressed = kind === "interaction" || isSingingClip;
+        if (this.focusSuppressed) {
           this.model.internalModel?.focusController?.focus?.(0, 0, true);
         }
         const ok = await this.model.motion(found.group, pickedIndex, 3);
@@ -305,6 +305,8 @@
       this.model = null;
       this.motionDefs = {};
       this.artBoundsLocal = null;
+      this.gazeAnchorNdc = { x: 0.5, y: 0.48 };
+      this.gazeParameterIds = null;
       this.resizeTimer = 0;
     }
 
@@ -368,6 +370,14 @@
           onError: (err) => reject(err),
         });
       });
+      if (this.model) {
+        try {
+          this.app.stage.removeChild(this.model);
+          this.model.destroy();
+        } catch {}
+        this.model = null;
+      }
+      this.artBoundsLocal = null;
       this.model = loaded;
       this.app.stage.addChild(loaded);
 
@@ -382,7 +392,219 @@
       setTimeout(() => this.measureAndRefitVisibleArt(), 250);
 
       director.bindModel(loaded, this.motionDefs);
+      this.installModelGazeBridge(loaded);
+      this.computeGazeAnchorFromModel(loaded);
       return this.motionDefs;
+    }
+
+    /**
+     * Locates the true screen-space normalized anchor `(nx, ny)` in `[0..1]` of the character's
+     * irises/face so left/right/up/down cursor tracking is centered on the eyes rather than
+     * the outer window border (eliminating left/right asymmetry when docked at corners).
+     */
+    computeGazeAnchorFromModel(model) {
+      try {
+        const internal = model?.internalModel;
+        const core = internal?.coreModel;
+        const raw = core?.getModel?.();
+        const d = raw?.drawables;
+        const ppu = Number(internal?.pixelsPerUnit) || 0;
+        const origW = Number(internal?.originalWidth) || 0;
+        const origH = Number(internal?.originalHeight) || 0;
+        if (!d || !(ppu > 0) || !(origW > 0) || !(origH > 0)) return;
+
+        let sx = 0;
+        let sy = 0;
+        let count = 0;
+        const matchOrder = [
+          /eye.*iris|pupil|eyeball/i,
+          /head_face|face/i,
+        ];
+        for (const re of matchOrder) {
+          for (let i = 0; i < d.count; i++) {
+            if (d.opacities[i] <= 0.01 || !re.test(d.ids[i])) continue;
+            const vp = d.vertexPositions[i];
+            for (let j = 0; j < vp.length; j += 2) {
+              sx += vp[j] * ppu + origW * 0.5;
+              sy += -vp[j + 1] * ppu + origH * 0.5;
+              count += 1;
+            }
+          }
+          if (count > 0) break;
+        }
+        if (count === 0) return;
+
+        this.eyeLocalPos = { x: sx / count, y: sy / count };
+        this.refreshGazeAnchorNdc();
+      } catch {}
+    }
+
+    refreshGazeAnchorNdc() {
+      if (!this.model || !this.canvas || !this.eyeLocalPos) return;
+      const w = this.canvas.width || 1;
+      const h = this.canvas.height || 1;
+      const scale = this.model.scale?.x || 1;
+      const ex = (this.model.x + this.eyeLocalPos.x * scale) / w;
+      const ey = (this.model.y + this.eyeLocalPos.y * scale) / h;
+      if (Number.isFinite(ex) && Number.isFinite(ey)) {
+        this.gazeAnchorNdc = {
+          x: Math.max(0.15, Math.min(0.85, ex)),
+          y: Math.max(0.15, Math.min(0.85, ey)),
+        };
+      }
+    }
+
+    /**
+     * Converts window-relative cursor coordinates `(lx, ly)` into proximity-gated, gentle
+     * `[-1..1]` gaze inputs centered on the character's eyes.
+     *
+     * When the cursor moves outside the near-field halo around the pet (`distNorm >= 1`),
+     * `atten` smoothly decays to `0` so the pet returns to facing straight ahead instead
+     * of staring sideways while you work elsewhere on screen.
+     */
+    computeSymmetricGaze(fallbackGx, fallbackGy, lx, ly) {
+      if (
+        typeof lx !== "number" ||
+        typeof ly !== "number" ||
+        !Number.isFinite(lx) ||
+        !Number.isFinite(ly)
+      ) {
+        return { x: fallbackGx, y: fallbackGy };
+      }
+      const ax = this.gazeAnchorNdc?.x ?? 0.5;
+      const ay = this.gazeAnchorNdc?.y ?? 0.48;
+      const dx = lx - ax;
+      const dy = ay - ly;
+
+      // Outer proximity halo (~1.35x window width, ~1.25x window height from eyes):
+      // beyond this ellipse the pet ignores the cursor and faces forward (0, 0).
+      const outerRx = 1.35;
+      const outerRy = 1.25;
+      const distNorm = Math.hypot(dx / outerRx, dy / outerRy);
+      if (distNorm >= 1.0) {
+        return { x: 0, y: 0 };
+      }
+
+      // Inner full-attention zone (`distNorm <= 0.48`), then smoothstep fade-out to `0` at `1.0`.
+      let atten = 1.0;
+      if (distNorm > 0.48) {
+        const t = (distNorm - 0.48) / (1.0 - 0.48);
+        atten = 1.0 - t * t * (3.0 - 2.0 * t);
+      }
+
+      const rawX = Math.max(-1, Math.min(1, dx / 0.72));
+      const rawY = Math.max(-1, Math.min(1, dy / 0.68));
+      return { x: rawX * atten, y: rawY * atten };
+    }
+
+    /**
+     * Bridges models that omit standard `ParamAngleX`/`ParamAngleY` (such as `ds-h-v3`,
+     * which rigs `ParamAngleZ`, `ParamBodyAngleZ`, `ParamV3HeadTilt`, `ParamV3BodyTilt`)
+     * so `focusController` produces visible head, body, hair-physics, and eye tracking.
+     */
+    installModelGazeBridge(model) {
+      const internal = model?.internalModel;
+      const core = internal?.coreModel;
+      const rawParams = core?.getModel?.()?.parameters;
+      if (!internal || !core || !rawParams || typeof internal.updateFocus !== "function") {
+        this.bridge.log("warn", "gaze bridge skipped: internalModel/coreModel missing");
+        return;
+      }
+      const existingIds = new Set(Array.isArray(rawParams.ids) ? rawParams.ids : []);
+      const hasStandardXY =
+        existingIds.has("ParamAngleX") && existingIds.has("ParamAngleY");
+      if (hasStandardXY) {
+        const origUpdateFocus = internal.updateFocus.bind(internal);
+        internal.updateFocus = () => {
+          const fc = internal.focusController;
+          if (!fc) return;
+          const savedX = fc.x;
+          const savedY = fc.y;
+          // Tone down default +/-30 deg swing to a gentler +/-13.5 deg.
+          fc.x = savedX * 0.45;
+          fc.y = savedY * 0.45;
+          try {
+            origUpdateFocus();
+          } finally {
+            fc.x = savedX;
+            fc.y = savedY;
+          }
+        };
+        this.bridge.log("info", "gaze bridge: damped standard ParamAngleX/Y");
+        return;
+      }
+
+      // Note: `core.getParameterIndex()` expects a `CubismId` handle (same object returned by
+      // `core.getParameterId(i)`), NOT a plain JS string! Look up index from `rawParams.ids` first.
+      const resolveId = (name) => {
+        if (!Array.isArray(rawParams.ids)) return null;
+        const idx = rawParams.ids.indexOf(name);
+        if (idx < 0 || idx >= rawParams.count) return null;
+        return typeof core.getParameterId === "function" ? core.getParameterId(idx) : null;
+      };
+
+      const idEyeX = resolveId("ParamEyeBallX");
+      const idEyeY = resolveId("ParamEyeBallY");
+      const idAngleX = resolveId("ParamAngleX");
+      const idAngleY = resolveId("ParamAngleY");
+      const idAngleZ = resolveId("ParamAngleZ");
+      const idBodyX = resolveId("ParamBodyAngleX");
+      const idBodyZ = resolveId("ParamBodyAngleZ");
+      const idV3HeadTilt = resolveId("ParamV3HeadTilt");
+      const idV3BodyTilt = resolveId("ParamV3BodyTilt");
+      const idV3Wait = resolveId("ParamV3Wait");
+      const idV3ThinkB = resolveId("ParamV3ThinkB");
+      const hasV3Rig = Boolean(idV3HeadTilt || idV3BodyTilt);
+
+      // Vertex deformation ground truth measured from `ds-h-v3.moc3`:
+      //   +ParamEyeBallX  -> iris moves RIGHT (+dx)
+      //   +ParamAngleZ    -> head tilts RIGHT (+dx)
+      //   +ParamBodyAngleZ-> upper body leans RIGHT (+dx)
+      //   +ParamV3HeadTilt-> head moves LEFT (-dx = -0.112) & DOWN (-dy)! (inverted sign!)
+      //   +ParamV3BodyTilt-> body leans LEFT (-dx = -0.062)! (inverted sign!)
+      //   Waiting motion sets ParamV3HeadTilt = +17.3 (tilts head LEFT); dampen gaze tilt when active.
+      this.bridge.log(
+        "info",
+        `gaze bridge bound: eyeX=${Boolean(idEyeX)} eyeY=${Boolean(idEyeY)} angleZ=${Boolean(idAngleZ)} headTilt=${Boolean(idV3HeadTilt)} bodyZ=${Boolean(idBodyZ)}`
+      );
+
+      internal.updateFocus = () => {
+        const fc = internal.focusController;
+        if (!fc) return;
+        const fx = Number(fc.x) || 0;
+        const fy = Number(fc.y) || 0;
+        if (Math.abs(fx) < 0.001 && Math.abs(fy) < 0.001) return;
+
+        const waitWeight = idV3Wait ? Number(core.getParameterValueById?.(idV3Wait)) || 0 : 0;
+        const thinkWeight = idV3ThinkB ? Number(core.getParameterValueById?.(idV3ThinkB)) || 0 : 0;
+        const poseDamp = waitWeight > 0.2 ? 0.35 : thinkWeight > 0.2 ? 0.65 : 1.0;
+
+        if (idEyeX) core.addParameterValueById(idEyeX, fx * 0.72);
+        if (idEyeY) core.addParameterValueById(idEyeY, fy * 0.72);
+
+        if (idAngleX) {
+          core.addParameterValueById(idAngleX, fx * 12);
+        } else if (idAngleZ) {
+          core.addParameterValueById(idAngleZ, fx * 5.5 * poseDamp);
+        }
+
+        if (idAngleY) {
+          core.addParameterValueById(idAngleY, fy * 10);
+        } else if (idV3HeadTilt) {
+          // Gentle head turn/nod (`ParamV3HeadTilt` has large mesh displacement per unit).
+          core.addParameterValueById(idV3HeadTilt, (-fx * 3.0 - fy * 1.8) * poseDamp);
+        }
+
+        if (idBodyX) {
+          core.addParameterValueById(idBodyX, fx * 4);
+        } else if (idBodyZ) {
+          core.addParameterValueById(idBodyZ, fx * 1.8 * poseDamp);
+        }
+
+        if (hasV3Rig && idV3BodyTilt && !idBodyX) {
+          core.addParameterValueById(idV3BodyTilt, -fx * 0.8 * poseDamp);
+        }
+      };
     }
 
     syncTickers(isActive, maxFps) {
@@ -440,6 +662,7 @@
         this.model.scale.set(newScale);
         this.model.x = w * 0.5 - this.artBoundsLocal.centerX * newScale;
         this.model.y = h - 8 - this.artBoundsLocal.bottomY * newScale;
+        this.refreshGazeAnchorNdc();
         this.app.render();
         return;
       }
@@ -455,6 +678,7 @@
       this.model.scale.set(targetScale);
       this.model.x = (this.canvas.width - rawW * targetScale) / 2;
       this.model.y = this.canvas.height - rawH * targetScale;
+      this.refreshGazeAnchorNdc();
       this.app.render();
     }
 

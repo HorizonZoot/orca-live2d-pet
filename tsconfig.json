@@ -4,7 +4,7 @@
     "noEmit": true,
     "strict": true,
     "types": ["node"],
-    "typeRoots": ["./node_modules/@types", "../../ccgui-plugin-live2d-pets/node_modules/@types"]
+    "typeRoots": ["./node_modules/@types", "../ccgui-plugin-live2d-pets/node_modules/@types"]
   },
   "include": [".orca/types/**/*.d.ts", "src/**/*.ts"]
 }

@@ -9,7 +9,7 @@ pub const BASE_HEIGHT: f64 = 440.0;
 pub const MIN_ZOOM: f64 = 0.45;
 pub const MAX_ZOOM: f64 = 2.20;
 pub const ZOOM_STEP: f64 = 0.08;
-pub const SHELL_WINDOW_TITLE: &str = "Orca Live2D Pet PoC";
+pub const SHELL_WINDOW_TITLE: &str = "Orca Live2D Pet";
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -211,6 +211,8 @@ impl PinPrefs {
 #[derive(Debug, Clone)]
 pub struct CliConfig {
     pub web_dir: PathBuf,
+    pub models_dir: Option<PathBuf>,
+    pub custom_model_dir: Option<PathBuf>,
     pub state_file: Option<PathBuf>,
     pub prefs_file: Option<PathBuf>,
     pub pin_file: Option<PathBuf>,
@@ -231,6 +233,8 @@ impl CliConfig {
         let default_orca_dir = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("orca"));
         let mut cfg = Self {
             web_dir: exe_dir.join("web"),
+            models_dir: None,
+            custom_model_dir: None,
             state_file: None,
             prefs_file: None,
             pin_file: None,
@@ -247,6 +251,14 @@ impl CliConfig {
             match args[i].as_str() {
                 "--web-dir" if i + 1 < args.len() => {
                     cfg.web_dir = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--models-dir" if i + 1 < args.len() => {
+                    cfg.models_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--custom-model-dir" if i + 1 < args.len() => {
+                    cfg.custom_model_dir = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
                 }
                 "--state-file" if i + 1 < args.len() => {
@@ -305,6 +317,8 @@ fn default_true() -> bool {
 pub struct ControlState {
     #[serde(default)]
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub custom_model_dir: Option<String>,
     #[serde(default)]
     pub click_mode: Option<ClickMode>,
     #[serde(default)]

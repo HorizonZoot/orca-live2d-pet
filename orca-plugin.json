@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
-  "id": "live2d-pet-poc",
-  "name": "Live2D Pet PoC (Option B)",
+  "id": "live2d-pet",
+  "name": "Live2D Pet",
   "version": "0.1.0",
-  "description": "Local Option B feasibility PoC: spawns a transparent WebView2 Live2D overlay window, syncs per-workspace Orca agent states, and supports Ctrl+Wheel zoom.",
+  "description": "Interactive transparent Live2D desktop companion for Orca: mirrors workspace & session agent states, supports head/body/arm/leg tap interactions, cursor gaze tracking, Ctrl+Wheel zoom, and 6 personas.",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
@@ -63,6 +63,30 @@
         "type": "string",
         "default": "off",
         "enum": ["off", "hover", "always"]
+      },
+      {
+        "key": "customModelPath",
+        "title": "自定义模型路径 / URL",
+        "description": "留空使用默认 ds-h-v3 模型；可填写本地 .model3.json 文件路径、模型目录路径或 https:// 远程模型地址。",
+        "type": "string",
+        "default": "",
+        "placeholder": "D:\\Models\\MyPet\\MyPet.model3.json"
+      },
+      {
+        "key": "releaseRepo",
+        "title": "运行包仓库 (Owner/Repo)",
+        "description": "用于首次「一键下载运行组件」拉取原生悬浮窗外壳与默认模型的 GitHub 仓库标识。",
+        "type": "string",
+        "default": "MurasameCyan/orca-live2d-pet",
+        "placeholder": "owner/orca-live2d-pet"
+      },
+      {
+        "key": "downloadMirror",
+        "title": "GitHub 下载镜像前缀（可选）",
+        "description": "国内网络拉取 GitHub Release 较慢时可填写加速前缀（留空直连 github.com）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://ghfast.top/"
       }
     ],
     "events": [
@@ -76,16 +100,20 @@
     "commands": [
       {
         "id": "toggle-pet",
-        "title": "Live2D Pet PoC: Toggle Overlay"
+        "title": "Live2D Pet: Toggle Overlay / Cycle Click-Through"
+      },
+      {
+        "id": "setup-runtime",
+        "title": "Live2D Pet: Download / Repair Runtime Bundle"
       }
     ],
     "statusBarItems": [
       {
         "id": "pet-toggle",
-        "text": "Live2D PoC",
+        "text": "Live2D",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "Toggle transparent Live2D overlay window (PoC)",
+        "tooltip": "Toggle Live2D desktop companion overlay",
         "command": "toggle-pet"
       }
     ]

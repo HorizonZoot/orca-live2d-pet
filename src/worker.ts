@@ -10,6 +10,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
+import { RuntimeBootstrapManager } from './bootstrap-manager'
 import { SessionRegistry, WorkspaceBucket } from './session-registry'
 import { ShellProcessManager } from './shell-manager'
 import {
@@ -25,11 +26,19 @@ import {
 import { WorkspaceRegistry } from './workspace-registry'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const POC_ROOT = resolve(HERE, '..', '..')
-const WEB_DIR = join(POC_ROOT, 'web')
-const STATE_DIR = join(POC_ROOT, 'runtime')
-const STATE_FILE = join(STATE_DIR, 'pet-state.json')
-const PIN_FILE = join(STATE_DIR, 'pet-pin.json')
+const PLUGIN_ROOT = resolve(HERE, '..')
+const WEB_DIR = join(PLUGIN_ROOT, 'web')
+
+function readManifestVersion(): string {
+  try {
+    const raw = readFileSync(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8')
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim()
+    }
+  } catch {}
+  return '0.1.0'
+}
 
 class AtomicJsonFile {
   static write(filePath: string, data: unknown): void {
@@ -58,6 +67,7 @@ class Live2DPetController {
   private readonly workspaces = new WorkspaceRegistry()
   private readonly sessions = new SessionRegistry()
   private readonly buckets = new Map<string, WorkspaceBucket>()
+  private readonly bootstrap: RuntimeBootstrapManager
   private readonly shell: ShellProcessManager
   private readonly disposables: Disposable[] = []
 
@@ -68,6 +78,9 @@ class Live2DPetController {
   private clickMode: ClickMode = 'smart'
   private readonly orcaOnly = true
   private syncSeq = 0
+
+  private bootstrapBadgeLabel = ''
+  private bootstrapErrorMsg = ''
 
   private targetMode: TargetMode = 'workspace'
   private pinnedSessionId = ''
@@ -80,10 +93,10 @@ class Live2DPetController {
 
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
-    this.shell = new ShellProcessManager(
-      { pocRoot: POC_ROOT, webDir: WEB_DIR, stateFile: STATE_FILE },
-      (msg) => this.orca.log(msg)
+    this.bootstrap = new RuntimeBootstrapManager(PLUGIN_ROOT, readManifestVersion(), (msg) =>
+      this.orca.log(msg)
     )
+    this.shell = new ShellProcessManager(this.bootstrap, (msg) => this.orca.log(msg))
   }
 
   private getBucket(wsId: string): WorkspaceBucket {
@@ -101,7 +114,7 @@ class Live2DPetController {
   }
 
   private savePinConfig(mode: TargetMode, sessionId: string): void {
-    AtomicJsonFile.write(PIN_FILE, {
+    AtomicJsonFile.write(this.bootstrap.pinFile, {
       mode,
       session_id: sessionId,
       refresh_nonce: this.lastRefreshNonce
@@ -125,6 +138,7 @@ class Live2DPetController {
     displayLabel: string
   ): void {
     this.lastPublishedState = state
+    const modelSource = this.bootstrap.resolveModelSource(this.settings.customModelPath)
     const snapshot: PetStateSnapshot = {
       state,
       agent,
@@ -134,6 +148,8 @@ class Live2DPetController {
       pinned_session_id: this.pinnedSessionId,
       target_key: targetKey,
       display_label: displayLabel,
+      model_url: modelSource.modelUrl,
+      custom_model_dir: modelSource.customModelDir,
       sessions: this.sessions.buildOrderedList(this.activeWorkspaceId, this.activeWorkspaceName),
       settings: this.settings,
       click_mode: this.clickMode,
@@ -141,11 +157,38 @@ class Live2DPetController {
       visible: this.visible,
       updatedAt: Date.now()
     }
-    AtomicJsonFile.write(STATE_FILE, snapshot)
+    AtomicJsonFile.write(this.bootstrap.stateFile, snapshot)
   }
 
   private async updateStatusBar(): Promise<void> {
     try {
+      if (this.bootstrap.isDownloading()) {
+        await this.orca.host.call('statusBar.update', {
+          id: 'pet-toggle',
+          icon: 'download',
+          text: `Live2D: 初始化运行包 ${this.bootstrapBadgeLabel || '...'}`.trim(),
+          tooltip: '正在从 GitHub Release 下载并校验原生悬浮窗与默认模型资源...',
+          tone: 'accent',
+          visible: true
+        })
+        return
+      }
+
+      const runtimeReady = this.bootstrap.isReady(this.settings.customModelPath)
+      if (!runtimeReady) {
+        await this.orca.host.call('statusBar.update', {
+          id: 'pet-toggle',
+          icon: 'download',
+          text: this.bootstrapErrorMsg ? 'Live2D: 下载失败（点击重试）' : 'Live2D: 点击一键安装运行包',
+          tooltip: this.bootstrapErrorMsg
+            ? `上次初始化失败：${this.bootstrapErrorMsg}（点击重试，或在设置页配置下载镜像前缀 / 自定义本地模型）`
+            : '首次使用：点击自动从 GitHub Release 下载透明悬浮窗外壳与默认 Live2D 模型（SHA-256 校验）',
+          tone: this.bootstrapErrorMsg ? 'danger' : 'warning',
+          visible: true
+        })
+        return
+      }
+
       const modeLabel = !this.visible
         ? 'off'
         : this.clickMode === 'smart'
@@ -162,6 +205,7 @@ class Live2DPetController {
           : ''
       await this.orca.host.call('statusBar.update', {
         id: 'pet-toggle',
+        icon: 'bot',
         text: this.visible ? `Live2D: ${this.lastPublishedState}${scopeTag} (${modeLabel})` : 'Live2D: off',
         tooltip: this.visible
           ? `${pinned ? `已固定会话：${pinned.title || pinned.id}` : `跟随工作区：${this.activeWorkspaceName || '未聚焦'}`} · 右键角色切换会话 · 点击状态栏切换穿透/隐藏`
@@ -500,10 +544,11 @@ class Live2DPetController {
   }
 
   private applyPinFile(): void {
-    if (!existsSync(PIN_FILE)) return
+    const pinFile = this.bootstrap.pinFile
+    if (!existsSync(pinFile)) return
     let raw = ''
     try {
-      raw = readFileSync(PIN_FILE, 'utf8')
+      raw = readFileSync(pinFile, 'utf8')
     } catch {
       return
     }
@@ -539,20 +584,77 @@ class Live2DPetController {
     }
   }
 
-  private startShell(): void {
-    if (this.shell.isRunning()) return
+  private startShell(): boolean {
+    if (this.shell.isRunning()) return true
+    if (!this.bootstrap.resolveShellExecutable()) {
+      void this.updateStatusBar()
+      return false
+    }
     this.publishCurrentState()
-    this.shell.start(() => {
-      if (this.visible) {
-        this.visible = false
-        this.publishCurrentState()
+    const modelSource = this.bootstrap.resolveModelSource(this.settings.customModelPath)
+    return this.shell.start(
+      {
+        webDir: WEB_DIR,
+        modelsDir: this.bootstrap.resolveModelsDir(),
+        customModelDir: modelSource.customModelDir,
+        stateFile: this.bootstrap.stateFile
+      },
+      () => {
+        if (this.visible) {
+          this.visible = false
+          this.publishCurrentState()
+        }
       }
-    })
+    )
+  }
+
+  private async runOneClickBootstrap(): Promise<string> {
+    if (this.bootstrap.isDownloading()) {
+      return '正在下载运行组件，请稍候...'
+    }
+    if (this.shell.isRunning()) {
+      this.shell.stop()
+    }
+    this.bootstrapErrorMsg = ''
+    this.bootstrapBadgeLabel = '准备中'
+    void this.updateStatusBar()
+    try {
+      await this.bootstrap.bootstrapFromRelease(
+        this.settings.releaseRepo,
+        this.settings.downloadMirror,
+        (progress) => {
+          this.bootstrapBadgeLabel = progress.label
+          void this.updateStatusBar()
+        }
+      )
+      this.bootstrapBadgeLabel = ''
+      this.visible = true
+      this.clickMode = 'smart'
+      this.startShell()
+      this.publishCurrentState()
+      return 'Live2D 运行组件与默认模型安装完成，已启动桌宠！'
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.bootstrapErrorMsg = msg
+      this.bootstrapBadgeLabel = ''
+      this.orca.log(`runtime bootstrap failed: ${msg}`)
+      void this.updateStatusBar()
+      throw new Error(`运行包安装失败：${msg}`)
+    }
   }
 
   async start(): Promise<void> {
     this.disposables.push(
+      this.orca.commands.register('setup-runtime', async () => {
+        return await this.runOneClickBootstrap()
+      })
+    )
+
+    this.disposables.push(
       this.orca.commands.register('toggle-pet', async () => {
+        if (!this.bootstrap.isReady(this.settings.customModelPath)) {
+          return await this.runOneClickBootstrap()
+        }
         const running = this.shell.isRunning()
         if (this.visible && running && this.clickMode === 'smart') {
           this.clickMode = 'always'
@@ -565,6 +667,7 @@ class Live2DPetController {
           this.startShell()
         }
         this.publishCurrentState()
+        return undefined
       })
     )
 
@@ -610,10 +713,10 @@ class Live2DPetController {
     await this.seedWorkspaceMetadata()
     await this.refreshAllWorkspaceSessions()
 
-    mkdirSync(STATE_DIR, { recursive: true })
+    mkdirSync(this.bootstrap.runtimeDir, { recursive: true })
     this.applyPinFile()
     try {
-      this.pinWatcher = watch(STATE_DIR, (_event, filename) => {
+      this.pinWatcher = watch(this.bootstrap.runtimeDir, (_event, filename) => {
         if (!filename || filename.startsWith('pet-pin.json')) {
           this.applyPinFile()
         }
@@ -632,7 +735,11 @@ class Live2DPetController {
       this.publishCurrentState()
     }
 
-    if (this.visible) this.startShell()
+    if (this.visible && this.bootstrap.isReady(this.settings.customModelPath)) {
+      this.startShell()
+    } else {
+      void this.updateStatusBar()
+    }
   }
 
   dispose(): void {

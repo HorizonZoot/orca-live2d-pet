@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build artifacts & local cargo config
 /shell/target/
+/shell/.cargo/
 
 # Runtime state, logs, captures, downloaded archives
 /runtime/
@@ -7,10 +8,10 @@
 *.tmp
 
 # Orca generated host typings & local dependencies
-/plugin/.orca/
+/.orca/
 node_modules/
 
-# Downloaded Live2D binary model packs (distributed via GitHub Releases)
+# Local Live2D binary model packs (distributed via GitHub Releases / user data dir)
 /web/models/*/
 
 # Editor / OS metadata

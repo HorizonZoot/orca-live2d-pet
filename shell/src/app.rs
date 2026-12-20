@@ -28,6 +28,7 @@ pub struct PetShellApplication {
     window: Window,
     overlay: OverlayWindowController,
     webview: WebView,
+    protocol_server: Arc<AssetProtocolServer>,
     hook: MouseWheelHook,
     orca_tracker: OrcaWindowTracker,
     view_tracker: OrcaViewTracker,
@@ -106,12 +107,25 @@ impl PetShellApplication {
         let last_dpi = overlay.dpi();
         overlay.apply_ex_style(is_click_through);
 
-        let protocol_server = Arc::new(AssetProtocolServer::new(web_dir));
+        let models_dir = cfg
+            .models_dir
+            .as_ref()
+            .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.clone()));
+        let custom_model_dir = cfg
+            .custom_model_dir
+            .as_ref()
+            .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.clone()));
+        let protocol_server = Arc::new(AssetProtocolServer::new(
+            web_dir,
+            models_dir,
+            custom_model_dir,
+        ));
+        let proto_for_webview = Arc::clone(&protocol_server);
         let webview = WebViewBuilder::new()
             .with_transparent(true)
             .with_background_color((0, 0, 0, 0))
             .with_custom_protocol("live2d".into(), move |_id, request| {
-                protocol_server.serve(request.uri().path())
+                proto_for_webview.serve(request.uri().path())
             })
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
@@ -178,6 +192,7 @@ impl PetShellApplication {
             window,
             overlay,
             webview,
+            protocol_server,
             hook,
             orca_tracker,
             view_tracker,
@@ -331,34 +346,33 @@ impl PetShellApplication {
         let inside = pt.x >= sr.left && pt.x < sr.right && pt.y >= sr.top && pt.y < sr.bottom;
         let lx = (pt.x - sr.left) as f64 / sw;
         let ly = (pt.y - sr.top) as f64 / sh;
-        let (gx, gy) = if let Some(or) = self.last_orca_rect {
+        let (_gx, _gy) = {
             let cx = (sr.left + sr.right) as f64 * 0.5;
-            let cy = (sr.top + sr.bottom) as f64 * 0.4;
-            let rx = ((or.right - or.left) as f64 * 0.55).max(200.0);
-            let ry = ((or.bottom - or.top) as f64 * 0.55).max(200.0);
+            let cy = (sr.top + sr.bottom) as f64 * 0.48;
+            let rx = (sw * 1.15).max(160.0);
+            let ry = (sh * 1.05).max(160.0);
             (
                 ((pt.x as f64 - cx) / rx).clamp(-1.0, 1.0),
                 ((cy - pt.y as f64) / ry).clamp(-1.0, 1.0),
             )
-        } else {
-            (
-                ((lx - 0.5) * 0.8).clamp(-1.0, 1.0),
-                ((0.4 - ly) * 0.8).clamp(-1.0, 1.0),
-            )
         };
+        let gx = _gx;
+        let gy = _gy;
 
         if self.menu_open {
             if self.is_click_through {
                 self.is_click_through = false;
                 self.overlay.apply_ex_style(false);
             }
-            let js = format!("window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});");
+            let js = format!(
+                "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3},{lx:.4},{ly:.4});"
+            );
             let _ = self.webview.evaluate_script(&js);
         } else if self.click_mode == ClickMode::Smart && Instant::now() >= self.dragging_until {
             if inside {
                 self.cursor_was_inside = true;
                 let js = format!(
-                    "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});window.__probeHit && window.__probeHit({lx:.4},{ly:.4});"
+                    "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3},{lx:.4},{ly:.4});window.__probeHit && window.__probeHit({lx:.4},{ly:.4});"
                 );
                 let _ = self.webview.evaluate_script(&js);
             } else if self.cursor_was_inside {
@@ -369,16 +383,19 @@ impl PetShellApplication {
                     self.overlay.apply_ex_style(true);
                 }
                 let js = format!(
-                    "window.__onCursorLeave && window.__onCursorLeave();window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});"
+                    "window.__onCursorLeave && window.__onCursorLeave();window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3},{lx:.4},{ly:.4});"
                 );
                 let _ = self.webview.evaluate_script(&js);
             } else {
-                let js =
-                    format!("window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});");
+                let js = format!(
+                    "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3},{lx:.4},{ly:.4});"
+                );
                 let _ = self.webview.evaluate_script(&js);
             }
         } else {
-            let js = format!("window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});");
+            let js = format!(
+                "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3},{lx:.4},{ly:.4});"
+            );
             let _ = self.webview.evaluate_script(&js);
         }
     }
@@ -406,6 +423,15 @@ impl PetShellApplication {
         self.last_state_raw = raw.clone();
         if let Some(ref ws_id) = ctrl.workspace_id {
             self.has_active_workspace = !ws_id.is_empty();
+        }
+        if let Some(ref custom_dir) = ctrl.custom_model_dir {
+            let next_dir = if custom_dir.trim().is_empty() {
+                None
+            } else {
+                let p = std::path::PathBuf::from(custom_dir.trim());
+                Some(fs::canonicalize(&p).unwrap_or(p))
+            };
+            self.protocol_server.set_custom_model_dir(next_dir);
         }
         let next_mode = ctrl.click_mode.unwrap_or_else(|| match ctrl.click_through {
             Some(true) => ClickMode::Always,

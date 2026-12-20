@@ -9,6 +9,9 @@ export interface PetSettings {
   enableSing: boolean
   singDelaySec: number
   badgeVisibility: BadgeVisibility
+  customModelPath: string
+  releaseRepo: string
+  downloadMirror: string
 }
 
 export interface SessionSummary {
@@ -36,6 +39,8 @@ export interface PetStateSnapshot {
   pinned_session_id: string
   target_key: string
   display_label: string
+  model_url: string
+  custom_model_dir: string
   sessions: SessionSummary[]
   settings: PetSettings
   click_mode: ClickMode
@@ -46,6 +51,7 @@ export interface PetStateSnapshot {
 
 export const DONE_HOLD_MS = 3500
 export const UNASSIGNED_WS = '__unassigned__'
+export const DEFAULT_RELEASE_REPO = 'MurasameCyan/orca-live2d-pet'
 
 export const STATE_PRIORITY: Readonly<Record<PetState, number>> = {
   idle: 0,
@@ -93,6 +99,24 @@ export class StateMapper {
       src.badgeVisibility === 'hover' || src.badgeVisibility === 'always'
         ? src.badgeVisibility
         : 'off'
-    return { persona, maxFps, enableSing, singDelaySec, badgeVisibility }
+    const customModelPath =
+      typeof src.customModelPath === 'string' ? src.customModelPath.trim() : ''
+    const releaseRepo =
+      typeof src.releaseRepo === 'string' && src.releaseRepo.trim()
+        ? src.releaseRepo.trim()
+        : DEFAULT_RELEASE_REPO
+    const downloadMirror =
+      typeof src.downloadMirror === 'string' ? src.downloadMirror.trim() : ''
+
+    return {
+      persona,
+      maxFps,
+      enableSing,
+      singDelaySec,
+      badgeVisibility,
+      customModelPath,
+      releaseRepo,
+      downloadMirror
+    }
   }
 }

@@ -115,8 +115,11 @@ impl SingleInstanceGuard {
             lparam: LPARAM,
         ) -> windows::core::BOOL {
             let self_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-            if hwnd != self_hwnd && read_window_title(hwnd) == SHELL_WINDOW_TITLE {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if hwnd != self_hwnd {
+                let title = read_window_title(hwnd);
+                if title == SHELL_WINDOW_TITLE || title == "Orca Live2D Pet PoC" {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
             true.into()
         }

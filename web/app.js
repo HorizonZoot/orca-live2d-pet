@@ -47,6 +47,10 @@
         this.canvas
       );
 
+      this.currentModelUrl = DEFAULT_MODEL_URL;
+      this.modelReloadBusy = false;
+      this.pendingModelUrl = null;
+
       this.settings = {
         persona: "healing",
         maxFps: 30,
@@ -350,12 +354,56 @@
       }
     }
 
+    async switchModelUrl(nextUrl) {
+      const targetUrl = typeof nextUrl === "string" && nextUrl.trim() ? nextUrl.trim() : DEFAULT_MODEL_URL;
+      if (targetUrl === this.currentModelUrl && this.stage.isReady) return;
+      if (this.modelReloadBusy) {
+        this.pendingModelUrl = targetUrl;
+        return;
+      }
+      this.modelReloadBusy = true;
+      try {
+        await this.stage.loadModel(targetUrl, this.director);
+        this.currentModelUrl = targetUrl;
+        this.fallbackCard.hide();
+        this.stage.syncTickers(this.isActive, this.settings.maxFps);
+        if (this.lastState) {
+          this.enterStateBehavior(this.lastState);
+        }
+      } catch (err) {
+        const msg = String(err?.message || err);
+        this.bridge.log("warn", `model switch failed (${targetUrl}): ${msg}`);
+        this.fallbackCard.show({
+          title: "Live2D 模型加载失败",
+          hint: "请检查自定义模型路径或在命令面板运行「Download / Repair Runtime Bundle」",
+          detail: msg,
+        });
+      } finally {
+        this.modelReloadBusy = false;
+        if (this.pendingModelUrl && this.pendingModelUrl !== this.currentModelUrl) {
+          const queued = this.pendingModelUrl;
+          this.pendingModelUrl = null;
+          void this.switchModelUrl(queued);
+        } else {
+          this.pendingModelUrl = null;
+        }
+      }
+    }
+
     applyState(next) {
       if (next && typeof next === "object") {
         this.lastPayload = next;
       }
       if (next?.settings) {
         this.applyIncomingSettings(next.settings);
+      }
+      if (typeof next?.model_url === "string" && next.model_url.trim()) {
+        const incomingUrl = next.model_url.trim();
+        if (this.stage.app && incomingUrl !== this.currentModelUrl) {
+          void this.switchModelUrl(incomingUrl);
+        } else if (!this.stage.app) {
+          this.currentModelUrl = incomingUrl;
+        }
       }
       const state = typeof next?.state === "string" ? next.state : "idle";
       this.workspaceName = typeof next?.workspace_name === "string" ? next.workspace_name : "";
@@ -420,9 +468,10 @@
           }
           this.stage.syncTickers(this.isActive, this.settings.maxFps);
         },
-        onGlobalCursor: (nx, ny) => {
-          this.gazeX = nx;
-          this.gazeY = ny;
+        onGlobalCursor: (nx, ny, lx, ly) => {
+          const sym = this.stage.computeSymmetricGaze(nx, ny, lx, ly);
+          this.gazeX = sym.x;
+          this.gazeY = sym.y;
           this.hasGaze = true;
           if (
             !this.isActive ||
@@ -596,12 +645,12 @@
       let modelError = null;
       let motionGroups = [];
       try {
-        const defs = await this.stage.loadModel(DEFAULT_MODEL_URL, this.director);
+        const defs = await this.stage.loadModel(this.currentModelUrl, this.director);
         motionGroups = Object.keys(defs);
         modelLoaded = true;
         this.fallbackCard.hide();
         this.stage.syncTickers(this.isActive, this.settings.maxFps);
-        this.bubble.show("大肥鱼（ds-h-v3）上线啦喵~", 3500);
+        this.bubble.show("Live2D 桌宠上线啦喵~", 3200);
         if (this.lastPayload) {
           const cached = this.lastPayload;
           this.lastState = null;
@@ -610,10 +659,10 @@
         }
       } catch (err) {
         modelError = String(err?.message || err);
-        this.bridge.log("warn", `ds-h-v3 model load failed: ${modelError}`);
+        this.bridge.log("warn", `model load failed (${this.currentModelUrl}): ${modelError}`);
         this.fallbackCard.show({
           title: "未检测到 Live2D 模型资源",
-          hint: "请将模型放入 web/models/ds-h-v3/ 后重载插件",
+          hint: "请在 Orca 命令面板运行「Live2D Pet: Download / Repair Runtime Bundle」或配置模型路径",
           detail: modelError,
         });
       }
