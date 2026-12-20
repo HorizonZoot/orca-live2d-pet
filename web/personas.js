@@ -1,5 +1,7 @@
 (() => {
-  window.LIVE2D_PERSONAS = {
+  const ns = (window.Live2DPet = window.Live2DPet || {});
+
+  const PERSONA_TABLES = {
     healing: {
       idle: ["一直陪着你哦~", "需要我的时候说一声~"],
       error: ["出错了呢…一起看看好吗？", "别急，我们慢慢来~"],
@@ -91,4 +93,63 @@
       tapBody: ["嘿嘿…最喜欢你了…", "再摸…要给你更多哦…", "身体…全是你的…", "再戳…就吃掉你…", "摸够了吗…我还没有…"],
     },
   };
+
+  const DEFAULT_PERSONA = "healing";
+
+  /**
+   * Encapsulates the 6 character persona line pools and non-repeating line selection.
+   */
+  class PersonaCatalog {
+    constructor(defaultId = DEFAULT_PERSONA) {
+      this.activeId = PERSONA_TABLES[defaultId] ? defaultId : DEFAULT_PERSONA;
+      this.lastPickedLine = "";
+    }
+
+    has(personaId) {
+      return Boolean(personaId && PERSONA_TABLES[personaId]);
+    }
+
+    setPersona(personaId) {
+      if (!this.has(personaId) || personaId === this.activeId) return false;
+      this.activeId = personaId;
+      return true;
+    }
+
+    get table() {
+      return PERSONA_TABLES[this.activeId] || PERSONA_TABLES[DEFAULT_PERSONA];
+    }
+
+    getStatePool(state, stageIdx = 0) {
+      const copy = this.table;
+      if (state === "thinking") {
+        const key = stageIdx >= 2 ? "thinking3" : stageIdx === 1 ? "thinking2" : "thinking1";
+        return copy[key] || copy.thinking1;
+      }
+      if (state === "waiting") {
+        const key = stageIdx >= 2 ? "waiting3" : stageIdx === 1 ? "waiting2" : "waiting1";
+        return copy[key] || copy.waiting1;
+      }
+      return copy[state];
+    }
+
+    getTapPool(part) {
+      const copy = this.table;
+      const key =
+        part === "head" ? "tapHead" : part === "arm" ? "tapArm" : part === "leg" ? "tapLeg" : "tapBody";
+      return copy[key] || copy.tapBody;
+    }
+
+    pickLine(pool) {
+      if (!Array.isArray(pool) || pool.length === 0) return "";
+      if (pool.length === 1) return pool[0];
+      const filtered = this.lastPickedLine ? pool.filter((x) => x !== this.lastPickedLine) : pool;
+      const candidates = filtered.length > 0 ? filtered : pool;
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      this.lastPickedLine = chosen;
+      return chosen;
+    }
+  }
+
+  window.LIVE2D_PERSONAS = PERSONA_TABLES;
+  ns.PersonaCatalog = PersonaCatalog;
 })();
