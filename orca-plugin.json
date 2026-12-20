@@ -3,7 +3,13 @@
   "id": "live2d-pet",
   "name": "Live2D Pet",
   "version": "0.1.0",
-  "description": "Interactive transparent Live2D desktop companion for Orca: mirrors workspace & session agent states, supports head/body/arm/leg tap interactions, cursor gaze tracking, Ctrl+Wheel zoom, and 6 personas.",
+  "description": "Orca desktop Live2D companion plugin adapted from ccgui-plugin-live2d-pets: mirrors workspace & session agent states in a transparent click-through overlay, with proximity gaze tracking, tap interactions, 6 personas, and built-in/one-click downloadable models.",
+  "author": {
+    "name": "HorizonZoot",
+    "url": "https://github.com/HorizonZoot"
+  },
+  "repository": "https://github.com/HorizonZoot/orca-live2d-pet",
+  "homepage": "https://github.com/HorizonZoot/orca-live2d-pet",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
@@ -25,12 +31,52 @@
   "contributes": {
     "settings": [
       {
+        "key": "modelPreset",
+        "title": "模型选择（选即切换 / 自动下载部署）",
+        "description": "内置 5 款 Live2D 官方免费示例经 CDN 直载（零体积）；选择 ds-h-v3 / GPT / Gemini / Claude 社区模型时将自动从原项目 Release 下载、校验并部署到本地目录；选择 custom 时使用下方自定义路径。",
+        "type": "string",
+        "default": "hiyori",
+        "enum": [
+          "hiyori",
+          "haru",
+          "mao",
+          "mark",
+          "natori",
+          "ds-h-v3",
+          "gpt-little",
+          "gemini-little",
+          "claude-little",
+          "custom"
+        ],
+        "enumLabels": [
+          "Hiyori（百瀬ひより · Live2D 官方示例）",
+          "Haru（春 · Live2D 官方示例）",
+          "Mao（Live2D 官方示例）",
+          "Mark（Live2D 官方示例）",
+          "Natori（Live2D 官方示例）",
+          "大肥鱼 ds-h-v3（自动下载部署 · 含唱歌循环）",
+          "GPT · 白发龙角与云朵（自动下载部署）",
+          "Gemini · 紫发猫耳与星星（自动下载部署）",
+          "Claude · 橙发读书（自动下载部署）",
+          "自定义本地路径 / URL"
+        ]
+      },
+      {
+        "key": "customModelPath",
+        "title": "自定义模型路径 / URL",
+        "description": "当上方「模型选择」设为 custom 时生效；可填本地 .model3.json 文件、模型目录路径或 https:// 远程模型地址。",
+        "type": "string",
+        "default": "",
+        "placeholder": "D:\\Models\\MyPet\\MyPet.model3.json"
+      },
+      {
         "key": "persona",
         "title": "台词人设",
         "description": "切换桌宠在待机、思考、等待确认、完成及点触互动时的性格台词（实时生效）。",
         "type": "string",
         "default": "healing",
-        "enum": ["healing", "tsundere", "genki", "airhead", "kuudere", "yandere"]
+        "enum": ["healing", "tsundere", "genki", "airhead", "kuudere", "yandere"],
+        "enumLabels": ["温柔治愈", "傲娇", "元气", "天然呆", "三无", "病娇"]
       },
       {
         "key": "maxFps",
@@ -42,15 +88,15 @@
       },
       {
         "key": "enableSing",
-        "title": "思考时进入唱歌动画",
-        "description": "开启后，当任务连续思考达到设定秒数时自动切入 ds-h-v3 唱歌循环与同步歌词。",
+        "title": "思考时进入工作/唱歌动画",
+        "description": "开启后，当任务连续思考达到设定秒数且当前模型自带 Working 动作组（如 ds-h-v3）时自动切入循环与同步歌词。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "singDelaySec",
         "title": "思考入唱等待秒数",
-        "description": "进入思考状态多少秒后开始唱歌（设为 0 则一思考立即开唱）。",
+        "description": "进入思考状态多少秒后切入 Working 循环（设为 0 则一思考立即切入）。",
         "type": "integer",
         "default": 15,
         "minimum": 0,
@@ -62,28 +108,21 @@
         "description": "控制角色脚边黑底状态胶囊的显示方式（默认隐藏，避免遮挡模型脚部）。",
         "type": "string",
         "default": "off",
-        "enum": ["off", "hover", "always"]
-      },
-      {
-        "key": "customModelPath",
-        "title": "自定义模型路径 / URL",
-        "description": "留空使用默认 ds-h-v3 模型；可填写本地 .model3.json 文件路径、模型目录路径或 https:// 远程模型地址。",
-        "type": "string",
-        "default": "",
-        "placeholder": "D:\\Models\\MyPet\\MyPet.model3.json"
+        "enum": ["off", "hover", "always"],
+        "enumLabels": ["隐藏", "悬停时显示", "始终显示"]
       },
       {
         "key": "releaseRepo",
-        "title": "运行包仓库 (Owner/Repo)",
-        "description": "用于首次「一键下载运行组件」拉取原生悬浮窗外壳与默认模型的 GitHub 仓库标识。",
+        "title": "悬浮窗外壳仓库 (Owner/Repo)",
+        "description": "用于首次一键下载透明悬浮窗外壳 (orca-live2d-pet-shell.exe) 的 GitHub 仓库标识。",
         "type": "string",
-        "default": "MurasameCyan/orca-live2d-pet",
-        "placeholder": "owner/orca-live2d-pet"
+        "default": "HorizonZoot/orca-live2d-pet",
+        "placeholder": "HorizonZoot/orca-live2d-pet"
       },
       {
         "key": "downloadMirror",
         "title": "GitHub 下载镜像前缀（可选）",
-        "description": "国内网络拉取 GitHub Release 较慢时可填写加速前缀（留空直连 github.com）。",
+        "description": "国内网络拉取 GitHub Release 外壳或模型包较慢时可填写加速前缀（留空直连 github.com）。",
         "type": "string",
         "default": "",
         "placeholder": "https://ghfast.top/"
@@ -104,7 +143,11 @@
       },
       {
         "id": "setup-runtime",
-        "title": "Live2D Pet: Download / Repair Runtime Bundle"
+        "title": "Live2D Pet: Download / Repair Overlay Shell"
+      },
+      {
+        "id": "install-model",
+        "title": "Live2D Pet: Download / Reinstall Selected Model Pack"
       }
     ],
     "statusBarItems": [

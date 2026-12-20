@@ -1,6 +1,7 @@
 MIT License
 
-Copyright (c) 2026 MurasameCyan
+Copyright (c) 2026 MurasameCyan (upstream ccgui-plugin-live2d-pets)
+Copyright (c) 2026 HorizonZoot (Orca desktop plugin & native overlay adaptation)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22,9 +23,12 @@ SOFTWARE.
 
 ---
 
-This license covers the plugin's own source code (`src/`, `web/*.js`, `web/index.html`, `shell/src/`).
-Bundled third-party runtime scripts under `web/vendor/` retain their original licenses and notices
-(Live2D Proprietary Software License for Cubism Core Redistributable Code, Live2D Open Software
-License for the Cubism Framework, and MIT for PixiJS / @pixi/unsafe-eval / pixi-live2d-display).
-Live2D model packages downloaded separately from GitHub Releases or imported locally remain governed
-by their respective rights holders' terms.
+This license covers the plugin and native overlay source code (`src/`, `web/*.js`,
+`web/index.html`, `shell/src/`). Bundled third-party runtime scripts under
+`web/vendor/` retain their original licenses and notices (Live2D Proprietary
+Software License for Cubism Core Redistributable Code, Live2D Open Software
+License for the Cubism Framework, and MIT for PixiJS / @pixi/unsafe-eval /
+pixi-live2d-display). Built-in sample models load directly from jsDelivr CDN under
+Live2D Sample Model Terms; optional community models (`ds-h-v3`, `gpt-little`,
+`gemini-little`, `claude-little`) are downloaded on demand from upstream releases
+and remain governed by their respective rights holders' terms.

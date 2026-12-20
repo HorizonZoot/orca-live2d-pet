@@ -11,7 +11,8 @@
     Live2DStage,
   } = window.Live2DPet;
 
-  const DEFAULT_MODEL_URL = "./models/ds-h-v3/ds-h-v3.model3.json";
+  const DEFAULT_MODEL_URL =
+    "https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Hiyori/Hiyori.model3.json";
 
   const STATE_MOTION_MAP = {
     idle: ["Idle"],
@@ -48,6 +49,7 @@
       );
 
       this.currentModelUrl = DEFAULT_MODEL_URL;
+      this.currentModelId = "hiyori";
       this.modelReloadBusy = false;
       this.pendingModelUrl = null;
 
@@ -375,7 +377,7 @@
         this.bridge.log("warn", `model switch failed (${targetUrl}): ${msg}`);
         this.fallbackCard.show({
           title: "Live2D 模型加载失败",
-          hint: "请检查自定义模型路径或在命令面板运行「Download / Repair Runtime Bundle」",
+          hint: "可在设置中切换内置 CDN 模型、填写镜像前缀后重试，或指定本地 .model3.json",
           detail: msg,
         });
       } finally {
@@ -396,6 +398,9 @@
       }
       if (next?.settings) {
         this.applyIncomingSettings(next.settings);
+      }
+      if (typeof next?.model_id === "string" && next.model_id.trim()) {
+        this.currentModelId = next.model_id.trim();
       }
       if (typeof next?.model_url === "string" && next.model_url.trim()) {
         const incomingUrl = next.model_url.trim();
@@ -661,8 +666,8 @@
         modelError = String(err?.message || err);
         this.bridge.log("warn", `model load failed (${this.currentModelUrl}): ${modelError}`);
         this.fallbackCard.show({
-          title: "未检测到 Live2D 模型资源",
-          hint: "请在 Orca 命令面板运行「Live2D Pet: Download / Repair Runtime Bundle」或配置模型路径",
+          title: "Live2D 模型加载失败",
+          hint: "请在 Orca 设置 → 插件 → Live2D Pet 切换模型，或运行命令下载所选模型包",
           detail: modelError,
         });
       }
@@ -677,7 +682,8 @@
           diag.alphaReadbackOk &&
           modelLoaded,
         detail: JSON.stringify({
-          model: "ds-h-v3",
+          model: this.currentModelId,
+          modelUrl: this.currentModelUrl,
           motionGroups,
           checks,
           renderer: diag.renderer,

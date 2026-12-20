@@ -1,15 +1,10 @@
-name: Release Runtime Bundle
+name: Release Overlay Shell
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      model_zip_url:
-        description: 'Optional URL to default ds-h-v3 model zip to bundle alongside shell.exe'
-        required: false
-        default: 'https://github.com/MurasameCyan/ccgui-plugin-live2d-pets/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.zip'
 
 permissions:
   contents: write
@@ -33,13 +28,11 @@ jobs:
         working-directory: shell
         run: cargo build --release --locked
 
-      - name: Assemble one-click runtime bundle
+      - name: Package shell-only runtime archive (~1 MB)
         shell: pwsh
-        env:
-          MODEL_ZIP_URL: ${{ inputs.model_zip_url || 'https://github.com/MurasameCyan/ccgui-plugin-live2d-pets/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.zip' }}
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path dist/bundle/bin, dist/bundle/models | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/bundle/bin | Out-Null
           $builtExe = if (Test-Path shell/target/release/orca-live2d-pet-shell.exe) {
             'shell/target/release/orca-live2d-pet-shell.exe'
           } else {
@@ -47,25 +40,12 @@ jobs:
           }
           Copy-Item $builtExe dist/bundle/bin/orca-live2d-pet-shell.exe
 
-          if ($env:MODEL_ZIP_URL) {
-            Write-Host "Fetching default model pack from $env:MODEL_ZIP_URL"
-            Invoke-WebRequest -Uri $env:MODEL_ZIP_URL -OutFile dist/model.zip
-            New-Item -ItemType Directory -Force -Path dist/model-unpack | Out-Null
-            tar.exe -xf dist/model.zip -C dist/model-unpack
-            if (Test-Path dist/model-unpack/ds-h-v3) {
-              Move-Item dist/model-unpack/ds-h-v3 dist/bundle/models/ds-h-v3
-            } else {
-              New-Item -ItemType Directory -Force -Path dist/bundle/models/ds-h-v3 | Out-Null
-              Get-ChildItem dist/model-unpack | Move-Item -Destination dist/bundle/models/ds-h-v3/
-            }
-          }
-
           Push-Location dist/bundle
-          tar.exe -a -cf ../live2d-pet-runtime-win-x64.zip bin models
+          tar.exe -a -cf ../orca-live2d-pet-shell-win-x64.zip bin
           Pop-Location
 
-          $hash = (Get-FileHash dist/live2d-pet-runtime-win-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  live2d-pet-runtime-win-x64.zip" | Set-Content -NoNewline -Encoding ascii dist/live2d-pet-runtime-win-x64.zip.sha256
+          $hash = (Get-FileHash dist/orca-live2d-pet-shell-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  orca-live2d-pet-shell-win-x64.zip" | Set-Content -NoNewline -Encoding ascii dist/orca-live2d-pet-shell-win-x64.zip.sha256
           Write-Host "SHA256: $hash"
 
       - name: Publish GitHub Release assets
@@ -73,5 +53,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/live2d-pet-runtime-win-x64.zip
-            dist/live2d-pet-runtime-win-x64.zip.sha256
+            dist/orca-live2d-pet-shell-win-x64.zip
+            dist/orca-live2d-pet-shell-win-x64.zip.sha256

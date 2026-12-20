@@ -2,8 +2,20 @@ export type PetState = 'idle' | 'thinking' | 'waiting' | 'done' | 'error'
 export type ClickMode = 'smart' | 'always' | 'never'
 export type TargetMode = 'workspace' | 'session'
 export type BadgeVisibility = 'off' | 'hover' | 'always'
+export type ModelPresetId =
+  | 'hiyori'
+  | 'haru'
+  | 'mao'
+  | 'mark'
+  | 'natori'
+  | 'ds-h-v3'
+  | 'gpt-little'
+  | 'gemini-little'
+  | 'claude-little'
+  | 'custom'
 
 export interface PetSettings {
+  modelPreset: ModelPresetId
   persona: string
   maxFps: number
   enableSing: boolean
@@ -39,6 +51,7 @@ export interface PetStateSnapshot {
   pinned_session_id: string
   target_key: string
   display_label: string
+  model_id: string
   model_url: string
   custom_model_dir: string
   sessions: SessionSummary[]
@@ -51,7 +64,8 @@ export interface PetStateSnapshot {
 
 export const DONE_HOLD_MS = 3500
 export const UNASSIGNED_WS = '__unassigned__'
-export const DEFAULT_RELEASE_REPO = 'MurasameCyan/orca-live2d-pet'
+export const DEFAULT_RELEASE_REPO = 'HorizonZoot/orca-live2d-pet'
+export const UPSTREAM_MODELS_REPO = 'MurasameCyan/ccgui-plugin-live2d-pets'
 
 export const STATE_PRIORITY: Readonly<Record<PetState, number>> = {
   idle: 0,
@@ -70,6 +84,19 @@ const VALID_PERSONAS = new Set([
   'yandere'
 ])
 
+const VALID_MODEL_PRESETS = new Set<ModelPresetId>([
+  'hiyori',
+  'haru',
+  'mao',
+  'mark',
+  'natori',
+  'ds-h-v3',
+  'gpt-little',
+  'gemini-little',
+  'claude-little',
+  'custom'
+])
+
 export class StateMapper {
   static fromAgentState(rawState: string | undefined, outcome?: string): PetState {
     if (rawState === 'working') return 'thinking'
@@ -84,6 +111,10 @@ export class StateMapper {
 
   static normalizeSettings(raw: Record<string, unknown> | null | undefined): PetSettings {
     const src = raw ?? {}
+    const modelPreset: ModelPresetId =
+      typeof src.modelPreset === 'string' && VALID_MODEL_PRESETS.has(src.modelPreset as ModelPresetId)
+        ? (src.modelPreset as ModelPresetId)
+        : 'hiyori'
     const persona =
       typeof src.persona === 'string' && VALID_PERSONAS.has(src.persona)
         ? src.persona
@@ -109,6 +140,7 @@ export class StateMapper {
       typeof src.downloadMirror === 'string' ? src.downloadMirror.trim() : ''
 
     return {
+      modelPreset,
       persona,
       maxFps,
       enableSing,

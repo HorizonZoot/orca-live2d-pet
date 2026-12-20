@@ -138,7 +138,7 @@ class Live2DPetController {
     displayLabel: string
   ): void {
     this.lastPublishedState = state
-    const modelSource = this.bootstrap.resolveModelSource(this.settings.customModelPath)
+    const modelSource = this.bootstrap.resolveModelSource(this.settings)
     const snapshot: PetStateSnapshot = {
       state,
       agent,
@@ -148,6 +148,7 @@ class Live2DPetController {
       pinned_session_id: this.pinnedSessionId,
       target_key: targetKey,
       display_label: displayLabel,
+      model_id: modelSource.modelId,
       model_url: modelSource.modelUrl,
       custom_model_dir: modelSource.customModelDir,
       sessions: this.sessions.buildOrderedList(this.activeWorkspaceId, this.activeWorkspaceName),
@@ -162,27 +163,45 @@ class Live2DPetController {
 
   private async updateStatusBar(): Promise<void> {
     try {
-      if (this.bootstrap.isDownloading()) {
+      if (this.bootstrap.isBusy()) {
+        const taskName = this.bootstrap.currentTaskLabel() || '下载资源'
         await this.orca.host.call('statusBar.update', {
           id: 'pet-toggle',
           icon: 'download',
-          text: `Live2D: 初始化运行包 ${this.bootstrapBadgeLabel || '...'}`.trim(),
-          tooltip: '正在从 GitHub Release 下载并校验原生悬浮窗与默认模型资源...',
+          text: `Live2D: ${taskName} ${this.bootstrapBadgeLabel || '...'}`.trim(),
+          tooltip: '正在从 GitHub Release 下载、校验 SHA-256 并部署到本地目录...',
           tone: 'accent',
           visible: true
         })
         return
       }
 
-      const runtimeReady = this.bootstrap.isReady(this.settings.customModelPath)
-      if (!runtimeReady) {
+      if (!this.bootstrap.isShellReady()) {
         await this.orca.host.call('statusBar.update', {
           id: 'pet-toggle',
           icon: 'download',
-          text: this.bootstrapErrorMsg ? 'Live2D: 下载失败（点击重试）' : 'Live2D: 点击一键安装运行包',
+          text: this.bootstrapErrorMsg ? 'Live2D: 外壳安装失败（点击重试）' : 'Live2D: 点击一键安装悬浮窗',
           tooltip: this.bootstrapErrorMsg
-            ? `上次初始化失败：${this.bootstrapErrorMsg}（点击重试，或在设置页配置下载镜像前缀 / 自定义本地模型）`
-            : '首次使用：点击自动从 GitHub Release 下载透明悬浮窗外壳与默认 Live2D 模型（SHA-256 校验）',
+            ? `上次初始化失败：${this.bootstrapErrorMsg}（点击重试，或在设置页配置 GitHub 镜像前缀）`
+            : '首次使用：点击自动下载透明悬浮窗外壳（约 1 MB，SHA-256 校验）；默认模型通过 Live2D 官方 CDN 直载',
+          tone: this.bootstrapErrorMsg ? 'danger' : 'warning',
+          visible: true
+        })
+        return
+      }
+
+      const modelSource = this.bootstrap.resolveModelSource(this.settings)
+      if (modelSource.needsDownload) {
+        const pack = RuntimeBootstrapManager.getDownloadablePack(this.settings.modelPreset)
+        await this.orca.host.call('statusBar.update', {
+          id: 'pet-toggle',
+          icon: 'download',
+          text: this.bootstrapErrorMsg
+            ? `Live2D: ${pack?.id ?? '模型'} 下载失败（点击重试）`
+            : `Live2D: 点击下载模型 ${pack?.id ?? ''}`.trim(),
+          tooltip: this.bootstrapErrorMsg
+            ? `上次模型部署失败：${this.bootstrapErrorMsg}（点击重试，或在设置页配置 GitHub 镜像前缀）`
+            : `点击自动下载并部署 ${pack?.displayName ?? this.settings.modelPreset} 到本地目录`,
           tone: this.bootstrapErrorMsg ? 'danger' : 'warning',
           visible: true
         })
@@ -208,7 +227,7 @@ class Live2DPetController {
         icon: 'bot',
         text: this.visible ? `Live2D: ${this.lastPublishedState}${scopeTag} (${modeLabel})` : 'Live2D: off',
         tooltip: this.visible
-          ? `${pinned ? `已固定会话：${pinned.title || pinned.id}` : `跟随工作区：${this.activeWorkspaceName || '未聚焦'}`} · 右键角色切换会话 · 点击状态栏切换穿透/隐藏`
+          ? `${pinned ? `已固定会话：${pinned.title || pinned.id}` : `跟随工作区：${this.activeWorkspaceName || '未聚焦'}`} · 模型：${modelSource.modelId} · 右键角色切换会话 · 点击状态栏切换穿透/隐藏`
           : '点击显示 Live2D 桌宠',
         tone:
           this.lastPublishedState === 'waiting'
@@ -591,7 +610,7 @@ class Live2DPetController {
       return false
     }
     this.publishCurrentState()
-    const modelSource = this.bootstrap.resolveModelSource(this.settings.customModelPath)
+    const modelSource = this.bootstrap.resolveModelSource(this.settings)
     return this.shell.start(
       {
         webDir: WEB_DIR,
@@ -608,9 +627,9 @@ class Live2DPetController {
     )
   }
 
-  private async runOneClickBootstrap(): Promise<string> {
-    if (this.bootstrap.isDownloading()) {
-      return '正在下载运行组件，请稍候...'
+  private async runShellBootstrap(): Promise<string> {
+    if (this.bootstrap.isBusy()) {
+      return '正在下载组件，请稍候...'
     }
     if (this.shell.isRunning()) {
       this.shell.stop()
@@ -619,7 +638,7 @@ class Live2DPetController {
     this.bootstrapBadgeLabel = '准备中'
     void this.updateStatusBar()
     try {
-      await this.bootstrap.bootstrapFromRelease(
+      await this.bootstrap.bootstrapShellFromRelease(
         this.settings.releaseRepo,
         this.settings.downloadMirror,
         (progress) => {
@@ -630,30 +649,81 @@ class Live2DPetController {
       this.bootstrapBadgeLabel = ''
       this.visible = true
       this.clickMode = 'smart'
-      this.startShell()
-      this.publishCurrentState()
-      return 'Live2D 运行组件与默认模型安装完成，已启动桌宠！'
+      const source = this.bootstrap.resolveModelSource(this.settings)
+      if (source.needsDownload) {
+        await this.runSelectedModelInstall()
+      } else {
+        this.startShell()
+        this.publishCurrentState()
+      }
+      return '透明悬浮窗外壳安装完成，已启动桌宠！'
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       this.bootstrapErrorMsg = msg
       this.bootstrapBadgeLabel = ''
-      this.orca.log(`runtime bootstrap failed: ${msg}`)
+      this.orca.log(`shell bootstrap failed: ${msg}`)
       void this.updateStatusBar()
-      throw new Error(`运行包安装失败：${msg}`)
+      throw new Error(`悬浮窗外壳安装失败：${msg}`)
+    }
+  }
+
+  private async runSelectedModelInstall(): Promise<string> {
+    const pack = RuntimeBootstrapManager.getDownloadablePack(this.settings.modelPreset)
+    if (!pack) {
+      return `当前模型「${this.settings.modelPreset}」为 CDN 直载或自定义路径，无需下载模型包。`
+    }
+    if (this.bootstrap.isBusy()) {
+      return '正在执行下载部署任务，请稍候...'
+    }
+    this.bootstrapErrorMsg = ''
+    this.bootstrapBadgeLabel = '准备中'
+    void this.updateStatusBar()
+    try {
+      await this.bootstrap.installModelPack(
+        pack.id,
+        this.settings.downloadMirror,
+        (progress) => {
+          this.bootstrapBadgeLabel = progress.label
+          void this.updateStatusBar()
+        }
+      )
+      this.bootstrapBadgeLabel = ''
+      this.publishCurrentState()
+      if (this.visible && this.bootstrap.isShellReady() && !this.shell.isRunning()) {
+        this.startShell()
+      }
+      return `模型「${pack.displayName}」已自动下载校验并部署完成！`
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.bootstrapErrorMsg = msg
+      this.bootstrapBadgeLabel = ''
+      this.orca.log(`model install failed (${pack.id}): ${msg}`)
+      void this.updateStatusBar()
+      throw new Error(`模型「${pack.displayName}」下载部署失败：${msg}`)
     }
   }
 
   async start(): Promise<void> {
     this.disposables.push(
       this.orca.commands.register('setup-runtime', async () => {
-        return await this.runOneClickBootstrap()
+        return await this.runShellBootstrap()
+      })
+    )
+
+    this.disposables.push(
+      this.orca.commands.register('install-model', async () => {
+        return await this.runSelectedModelInstall()
       })
     )
 
     this.disposables.push(
       this.orca.commands.register('toggle-pet', async () => {
-        if (!this.bootstrap.isReady(this.settings.customModelPath)) {
-          return await this.runOneClickBootstrap()
+        if (!this.bootstrap.isShellReady()) {
+          return await this.runShellBootstrap()
+        }
+        const modelSource = this.bootstrap.resolveModelSource(this.settings)
+        if (modelSource.needsDownload) {
+          return await this.runSelectedModelInstall()
         }
         const running = this.shell.isRunning()
         if (this.visible && running && this.clickMode === 'smart') {
@@ -703,8 +773,17 @@ class Live2DPetController {
         void this.orca.settings
           .get()
           .then((raw) => {
+            const prevPreset = this.settings.modelPreset
             this.settings = StateMapper.normalizeSettings(raw)
+            const source = this.bootstrap.resolveModelSource(this.settings)
             this.publishCurrentState()
+            if (
+              source.needsDownload &&
+              (this.settings.modelPreset !== prevPreset || !this.bootstrap.isBusy())
+            ) {
+              // Selecting a downloadable model in Settings triggers one-click download & deployment automatically.
+              void this.runSelectedModelInstall().catch(() => {})
+            }
           })
           .catch(() => {})
       })
@@ -735,7 +814,7 @@ class Live2DPetController {
       this.publishCurrentState()
     }
 
-    if (this.visible && this.bootstrap.isReady(this.settings.customModelPath)) {
+    if (this.visible && this.bootstrap.isShellReady()) {
       this.startShell()
     } else {
       void this.updateStatusBar()

@@ -15,10 +15,18 @@ import { get as httpsGet } from 'node:https'
 import { get as httpGet } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import {
+  DEFAULT_RELEASE_REPO,
+  UPSTREAM_MODELS_REPO,
+  type ModelPresetId,
+  type PetSettings
+} from './types'
 
 export interface ResolvedModelSource {
+  modelId: string
   modelUrl: string
   customModelDir: string
+  needsDownload: boolean
 }
 
 export interface BootstrapProgress {
@@ -27,15 +35,70 @@ export interface BootstrapProgress {
   percent?: number
 }
 
-const DEFAULT_MODEL_SUBPATH = 'ds-h-v3/ds-h-v3.model3.json'
-const BUNDLE_FILENAME = 'live2d-pet-runtime-win-x64.zip'
-const BUNDLE_SHA256_FILENAME = 'live2d-pet-runtime-win-x64.zip.sha256'
+export interface DownloadableModelPack {
+  id: Exclude<ModelPresetId, 'hiyori' | 'haru' | 'mao' | 'mark' | 'natori' | 'custom'>
+  displayName: string
+  folderName: string
+  entryFile: string
+  zipUrl: string
+  sha256Url?: string
+}
+
+const SHELL_BUNDLE_FILENAME = 'orca-live2d-pet-shell-win-x64.zip'
+const SHELL_BUNDLE_SHA256_FILENAME = 'orca-live2d-pet-shell-win-x64.zip.sha256'
+const LEGACY_BUNDLE_FILENAME = 'live2d-pet-runtime-win-x64.zip'
+const LEGACY_BUNDLE_SHA256_FILENAME = 'live2d-pet-runtime-win-x64.zip.sha256'
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
+const CDN_SAMPLE_MODELS: Readonly<Record<string, string>> = {
+  hiyori:
+    'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Hiyori/Hiyori.model3.json',
+  haru: 'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Haru/Haru.model3.json',
+  mao: 'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Mao/Mao.model3.json',
+  mark: 'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Mark/Mark.model3.json',
+  natori:
+    'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Natori/Natori.model3.json'
+}
+
+const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> = {
+  'ds-h-v3': {
+    id: 'ds-h-v3',
+    displayName: '大肥鱼 ds-h-v3',
+    folderName: 'ds-h-v3',
+    entryFile: 'ds-h-v3.model3.json',
+    zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.zip`,
+    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.sha256`
+  },
+  'gpt-little': {
+    id: 'gpt-little',
+    displayName: 'GPT · 白发龙角与云朵',
+    folderName: 'gpt-little',
+    entryFile: 'gpt-little.model3.json',
+    zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gpt-little-20261130/gpt-little-runtime.zip`,
+    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gpt-little-20261130/gpt-little-runtime.sha256`
+  },
+  'gemini-little': {
+    id: 'gemini-little',
+    displayName: 'Gemini · 紫发猫耳与星星',
+    folderName: 'gemini-little',
+    entryFile: 'gemini-little.model3.json',
+    zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gemini-little-20261130/gemini-little-runtime.zip`,
+    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gemini-little-20261130/gemini-little-runtime.sha256`
+  },
+  'claude-little': {
+    id: 'claude-little',
+    displayName: 'Claude · 橙发读书',
+    folderName: 'claude-little',
+    entryFile: 'claude-little.model3.json',
+    zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-claude-little-20261130/claude-little-runtime.zip`,
+    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-claude-little-20261130/claude-little-runtime.sha256`
+  }
+}
+
 /**
- * Manages the external `%APPDATA%/orca/plugin-data/live2d-pet` directory,
- * local/dev runtime discovery, custom model resolution, and user-initiated
- * one-click GitHub Release runtime bundle bootstrap with SHA-256 verification.
+ * Manages `%APPDATA%/orca/plugin-data/live2d-pet`, native overlay shell bootstrap,
+ * built-in Live2D official CDN samples, and one-click on-demand download & deployment
+ * of upstream community model packs (`ds-h-v3`, `gpt-little`, `gemini-little`, `claude-little`).
  */
 export class RuntimeBootstrapManager {
   readonly pluginRoot: string
@@ -47,7 +110,8 @@ export class RuntimeBootstrapManager {
   readonly stateFile: string
   readonly pinFile: string
 
-  private downloading: Promise<void> | null = null
+  private activeTask: Promise<void> | null = null
+  private activeTaskLabel = ''
   private readonly log: (message: string) => void
 
   constructor(pluginRoot: string, pluginVersion: string, logger: (message: string) => void) {
@@ -74,13 +138,16 @@ export class RuntimeBootstrapManager {
     return join(home, 'AppData', 'Roaming', 'orca')
   }
 
+  static getDownloadablePack(presetId: ModelPresetId): DownloadableModelPack | null {
+    return DOWNLOADABLE_MODEL_PACKS[presetId] ?? null
+  }
+
   private ensureDirectoriesAndMigrateLegacy(): void {
     try {
       mkdirSync(this.binDir, { recursive: true })
       mkdirSync(this.modelsDir, { recursive: true })
       mkdirSync(this.runtimeDir, { recursive: true })
 
-      // Migrate legacy PoC runtime preferences (`pet-ui.json` / `pet-pin.json`) once if present.
       const legacyRuntime = join(this.pluginRoot, 'runtime')
       for (const name of ['pet-ui.json', 'pet-pin.json']) {
         const src = join(legacyRuntime, name)
@@ -98,10 +165,6 @@ export class RuntimeBootstrapManager {
     }
   }
 
-  /**
-   * Resolves the native overlay shell binary, preferring a local developer `cargo build`
-   * when developing inside a source checkout, then falling back to `%APPDATA%`.
-   */
   resolveShellExecutable(): string | null {
     const candidates = [
       join(this.pluginRoot, 'shell', 'target', 'release', 'orca-live2d-pet-shell.exe'),
@@ -115,89 +178,114 @@ export class RuntimeBootstrapManager {
     return null
   }
 
-  /**
-   * Resolves the root directory containing default model packs (`models/<id>/...`).
-   */
   resolveModelsDir(): string {
-    const devModels = join(this.pluginRoot, 'web', 'models')
-    if (existsSync(join(devModels, DEFAULT_MODEL_SUBPATH))) {
-      return devModels
-    }
     return this.modelsDir
   }
 
-  hasDefaultModel(): boolean {
-    return (
-      existsSync(join(this.modelsDir, DEFAULT_MODEL_SUBPATH)) ||
-      existsSync(join(this.pluginRoot, 'web', 'models', DEFAULT_MODEL_SUBPATH))
-    )
+  private findModelEntryInDir(dir: string, preferredEntry?: string): string | null {
+    if (!existsSync(dir)) return null
+    if (preferredEntry && existsSync(join(dir, preferredEntry))) {
+      return preferredEntry
+    }
+    try {
+      const files = readdirSync(dir)
+      const hit = files.find((f) => /\.model3?\.json$/i.test(f))
+      return hit ?? null
+    } catch {
+      return null
+    }
+  }
+
+  hasDownloadedModelPack(presetId: ModelPresetId): boolean {
+    const pack = RuntimeBootstrapManager.getDownloadablePack(presetId)
+    if (!pack) return false
+    const entry = this.findModelEntryInDir(join(this.modelsDir, pack.folderName), pack.entryFile)
+    return Boolean(entry)
   }
 
   /**
-   * Resolves custom model settings (remote HTTPS URL, local `.model3.json` file, or folder)
-   * into a WebView-loadable URL plus optional `customModelDir` mount root.
+   * Resolves the active `modelPreset` + `customModelPath` settings into a WebView-loadable URL,
+   * optional `customModelDir` mount root, and whether a downloadable pack still needs deployment.
    */
-  resolveModelSource(customModelSetting: string): ResolvedModelSource {
-    const trimmed = customModelSetting.trim()
-    if (!trimmed) {
-      return {
-        modelUrl: `./models/${DEFAULT_MODEL_SUBPATH}`,
-        customModelDir: ''
-      }
-    }
+  resolveModelSource(settings: Pick<PetSettings, 'modelPreset' | 'customModelPath'>): ResolvedModelSource {
+    const preset = settings.modelPreset
+    const trimmedCustom = settings.customModelPath.trim()
 
-    if (/^https?:\/\//i.test(trimmed)) {
-      return {
-        modelUrl: trimmed,
-        customModelDir: ''
-      }
-    }
-
-    try {
-      if (existsSync(trimmed)) {
-        const st = statSync(trimmed)
-        if (st.isFile() && /\.model3?\.json$/i.test(trimmed)) {
-          return {
-            modelUrl: `./custom-model/${encodeURIComponent(basename(trimmed))}`,
-            customModelDir: dirname(trimmed)
-          }
+    if (preset === 'custom' && trimmedCustom) {
+      if (/^https?:\/\//i.test(trimmedCustom)) {
+        return {
+          modelId: 'custom',
+          modelUrl: trimmedCustom,
+          customModelDir: '',
+          needsDownload: false
         }
-        if (st.isDirectory()) {
-          const entry = readdirSync(trimmed).find((f) => /\.model3?\.json$/i.test(f))
-          if (entry) {
+      }
+      try {
+        if (existsSync(trimmedCustom)) {
+          const st = statSync(trimmedCustom)
+          if (st.isFile() && /\.model3?\.json$/i.test(trimmedCustom)) {
             return {
-              modelUrl: `./custom-model/${encodeURIComponent(entry)}`,
-              customModelDir: trimmed
+              modelId: 'custom',
+              modelUrl: `./custom-model/${encodeURIComponent(basename(trimmedCustom))}`,
+              customModelDir: dirname(trimmedCustom),
+              needsDownload: false
+            }
+          }
+          if (st.isDirectory()) {
+            const entry = this.findModelEntryInDir(trimmedCustom)
+            if (entry) {
+              return {
+                modelId: 'custom',
+                modelUrl: `./custom-model/${encodeURIComponent(entry)}`,
+                customModelDir: trimmedCustom,
+                needsDownload: false
+              }
             }
           }
         }
+      } catch (err) {
+        this.log(`invalid customModelPath "${trimmedCustom}": ${String(err)}`)
       }
-    } catch (err) {
-      this.log(`invalid customModelPath "${trimmed}": ${String(err)}`)
     }
 
+    const pack = RuntimeBootstrapManager.getDownloadablePack(preset)
+    if (pack) {
+      const entry = this.findModelEntryInDir(join(this.modelsDir, pack.folderName), pack.entryFile)
+      if (entry) {
+        return {
+          modelId: pack.id,
+          modelUrl: `./models/${pack.folderName}/${encodeURIComponent(entry)}`,
+          customModelDir: '',
+          needsDownload: false
+        }
+      }
+      return {
+        modelId: pack.id,
+        modelUrl: CDN_SAMPLE_MODELS.hiyori,
+        customModelDir: '',
+        needsDownload: true
+      }
+    }
+
+    const cdnUrl = CDN_SAMPLE_MODELS[preset] ?? CDN_SAMPLE_MODELS.hiyori
     return {
-      modelUrl: `./models/${DEFAULT_MODEL_SUBPATH}`,
-      customModelDir: ''
+      modelId: CDN_SAMPLE_MODELS[preset] ? preset : 'hiyori',
+      modelUrl: cdnUrl,
+      customModelDir: '',
+      needsDownload: false
     }
   }
 
-  isReady(customModelSetting: string): boolean {
-    if (process.platform !== 'win32') return false
-    const hasShell = Boolean(this.resolveShellExecutable())
-    if (!hasShell) return false
-    const trimmed = customModelSetting.trim()
-    if (trimmed) {
-      const resolved = this.resolveModelSource(trimmed)
-      if (resolved.customModelDir || /^https?:\/\//i.test(resolved.modelUrl)) {
-        return true
-      }
-    }
-    return this.hasDefaultModel()
+  isShellReady(): boolean {
+    return process.platform === 'win32' && Boolean(this.resolveShellExecutable())
   }
 
-  isDownloading(): boolean {
-    return this.downloading !== null
+  isBusy(): boolean {
+    return this.activeTask !== null
+  }
+
+  currentTaskLabel(): string {
+    return this.activeTaskLabel
   }
 
   private static applyMirror(url: string, mirrorPrefix: string): string {
@@ -217,6 +305,35 @@ export class RuntimeBootstrapManager {
     return match ? match[1].toLowerCase() : null
   }
 
+  private static copyDirectoryRecursive(fromDir: string, toDir: string): void {
+    mkdirSync(toDir, { recursive: true })
+    for (const name of readdirSync(fromDir)) {
+      const src = join(fromDir, name)
+      const dst = join(toDir, name)
+      if (statSync(src).isDirectory()) {
+        RuntimeBootstrapManager.copyDirectoryRecursive(src, dst)
+      } else {
+        copyFileSync(src, dst)
+      }
+    }
+  }
+
+  private static findDirectoryContainingModelJson(rootDir: string, depth = 0): string | null {
+    if (depth > 3 || !existsSync(rootDir)) return null
+    const entries = readdirSync(rootDir)
+    if (entries.some((name) => /\.model3?\.json$/i.test(name))) {
+      return rootDir
+    }
+    for (const name of entries) {
+      const child = join(rootDir, name)
+      if (statSync(child).isDirectory()) {
+        const found = RuntimeBootstrapManager.findDirectoryContainingModelJson(child, depth + 1)
+        if (found) return found
+      }
+    }
+    return null
+  }
+
   private static downloadToFile(
     url: string,
     destPath: string,
@@ -224,7 +341,7 @@ export class RuntimeBootstrapManager {
     redirectDepth = 0
   ): Promise<void> {
     if (redirectDepth > 6) {
-      return Promise.reject(new Error('Too many HTTP redirects while downloading runtime bundle'))
+      return Promise.reject(new Error('Too many HTTP redirects while downloading asset'))
     }
     return new Promise((resolve, reject) => {
       const getter = url.startsWith('http://') ? httpGet : httpsGet
@@ -281,7 +398,7 @@ export class RuntimeBootstrapManager {
         }
       )
       req.on('error', reject)
-      req.setTimeout(60_000, () => {
+      req.setTimeout(90_000, () => {
         req.destroy(new Error(`Download timed out: ${url}`))
       })
     })
@@ -306,11 +423,24 @@ export class RuntimeBootstrapManager {
     })
   }
 
+  private runExclusiveTask(label: string, fn: () => Promise<void>): Promise<void> {
+    if (this.activeTask) {
+      return this.activeTask
+    }
+    this.activeTaskLabel = label
+    const p = fn().finally(() => {
+      this.activeTask = null
+      this.activeTaskLabel = ''
+    })
+    this.activeTask = p
+    return p
+  }
+
   /**
-   * Stops any running overlay shell before replacing binaries, then downloads,
-   * verifies (SHA-256), and unpacks `live2d-pet-runtime-win-x64.zip` from GitHub Releases.
+   * Downloads, SHA-256 verifies, and installs the native Win32/WebView2 overlay shell binary
+   * (`orca-live2d-pet-shell-win-x64.zip`, ~1 MB) from the configured GitHub Release.
    */
-  async bootstrapFromRelease(
+  async bootstrapShellFromRelease(
     releaseRepo: string,
     mirrorPrefix: string,
     onProgress: (progress: BootstrapProgress) => void
@@ -318,41 +448,50 @@ export class RuntimeBootstrapManager {
     if (process.platform !== 'win32') {
       throw new Error('Live2D native transparent overlay currently supports Windows 10/11 only.')
     }
-    if (this.downloading) {
-      return this.downloading
-    }
 
-    const repo = REPO_RE.test(releaseRepo.trim())
-      ? releaseRepo.trim()
-      : 'MurasameCyan/orca-live2d-pet'
+    const repo = REPO_RE.test(releaseRepo.trim()) ? releaseRepo.trim() : DEFAULT_RELEASE_REPO
     const tag = `v${this.pluginVersion}`
     const baseReleaseUrl = `https://github.com/${repo}/releases/download/${tag}`
-    const zipUrl = RuntimeBootstrapManager.applyMirror(
-      `${baseReleaseUrl}/${BUNDLE_FILENAME}`,
-      mirrorPrefix
-    )
-    const shaUrl = RuntimeBootstrapManager.applyMirror(
-      `${baseReleaseUrl}/${BUNDLE_SHA256_FILENAME}`,
-      mirrorPrefix
-    )
 
-    const run = async (): Promise<void> => {
-      const stagingDir = join(this.dataRoot, `staging-${Date.now()}`)
-      const zipPath = join(stagingDir, BUNDLE_FILENAME)
-      const shaPath = join(stagingDir, BUNDLE_SHA256_FILENAME)
+    return this.runExclusiveTask('安装悬浮窗外壳', async () => {
+      const stagingDir = join(this.dataRoot, `staging-shell-${Date.now()}`)
+      const zipPath = join(stagingDir, SHELL_BUNDLE_FILENAME)
+      const shaPath = join(stagingDir, SHELL_BUNDLE_SHA256_FILENAME)
       const unpackDir = join(stagingDir, 'unpacked')
 
       try {
         mkdirSync(stagingDir, { recursive: true })
-        this.log(`bootstrapping runtime bundle from ${zipUrl}`)
         onProgress({ phase: 'downloading', label: '0%', percent: 0 })
 
-        await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
+        // Try current shell-only artifact name first; fall back to legacy combined bundle name if present.
+        let zipUrl = RuntimeBootstrapManager.applyMirror(
+          `${baseReleaseUrl}/${SHELL_BUNDLE_FILENAME}`,
+          mirrorPrefix
+        )
+        let shaUrl = RuntimeBootstrapManager.applyMirror(
+          `${baseReleaseUrl}/${SHELL_BUNDLE_SHA256_FILENAME}`,
+          mirrorPrefix
+        )
+        try {
+          await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
+        } catch {
+          zipUrl = RuntimeBootstrapManager.applyMirror(
+            `${baseReleaseUrl}/${LEGACY_BUNDLE_FILENAME}`,
+            mirrorPrefix
+          )
+          shaUrl = RuntimeBootstrapManager.applyMirror(
+            `${baseReleaseUrl}/${LEGACY_BUNDLE_SHA256_FILENAME}`,
+            mirrorPrefix
+          )
+          await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
+        }
+
         const expectedSha = RuntimeBootstrapManager.parseSha256Text(readFileSync(shaPath, 'utf8'))
         if (!expectedSha) {
           throw new Error(`Invalid SHA-256 checksum manifest at ${shaUrl}`)
         }
 
+        this.log(`downloading overlay shell from ${zipUrl}`)
         await RuntimeBootstrapManager.downloadToFile(zipUrl, zipPath, (pct) => {
           onProgress({ phase: 'downloading', label: `${pct}%`, percent: pct })
         })
@@ -363,7 +502,7 @@ export class RuntimeBootstrapManager {
           throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`)
         }
 
-        onProgress({ phase: 'extracting', label: '解压运行包' })
+        onProgress({ phase: 'extracting', label: '解压外壳' })
         await RuntimeBootstrapManager.extractZipArchive(zipPath, unpackDir)
 
         const unpackedShell = join(unpackDir, 'bin', 'orca-live2d-pet-shell.exe')
@@ -374,7 +513,7 @@ export class RuntimeBootstrapManager {
             ? flatShell
             : null
         if (!shellSource) {
-          throw new Error('Runtime bundle did not contain orca-live2d-pet-shell.exe')
+          throw new Error('Release archive did not contain orca-live2d-pet-shell.exe')
         }
 
         const targetShell = join(this.binDir, `orca-live2d-pet-shell-v${this.pluginVersion}.exe`)
@@ -387,48 +526,90 @@ export class RuntimeBootstrapManager {
           rmSync(tmpShell, { force: true })
         }
 
-        const unpackedModels = join(unpackDir, 'models')
-        if (existsSync(unpackedModels)) {
-          for (const entry of readdirSync(unpackedModels)) {
-            const srcModelDir = join(unpackedModels, entry)
-            const dstModelDir = join(this.modelsDir, entry)
-            if (statSync(srcModelDir).isDirectory()) {
-              rmSync(dstModelDir, { recursive: true, force: true })
-              try {
-                renameSync(srcModelDir, dstModelDir)
-              } catch {
-                // Fallback if staging & modelsDir ever live on different volumes or face AV locks.
-                mkdirSync(dstModelDir, { recursive: true })
-                const copyTree = (from: string, to: string): void => {
-                  for (const name of readdirSync(from)) {
-                    const s = join(from, name)
-                    const d = join(to, name)
-                    if (statSync(s).isDirectory()) {
-                      mkdirSync(d, { recursive: true })
-                      copyTree(s, d)
-                    } else {
-                      copyFileSync(s, d)
-                    }
-                  }
-                }
-                copyTree(srcModelDir, dstModelDir)
-              }
-            }
-          }
-        }
-
         onProgress({ phase: 'done', label: '就绪', percent: 100 })
-        this.log(`runtime bootstrap completed -> ${targetShell}`)
+        this.log(`overlay shell bootstrap completed -> ${targetShell}`)
       } finally {
         try {
           rmSync(stagingDir, { recursive: true, force: true })
         } catch {}
       }
+    })
+  }
+
+  /**
+   * Downloads, SHA-256 verifies, and deploys an upstream community model pack
+   * (`ds-h-v3`, `gpt-little`, `gemini-little`, `claude-little`) into `%APPDATA%/.../models/<id>`.
+   */
+  async installModelPack(
+    presetId: ModelPresetId,
+    mirrorPrefix: string,
+    onProgress: (progress: BootstrapProgress) => void
+  ): Promise<DownloadableModelPack> {
+    const pack = RuntimeBootstrapManager.getDownloadablePack(presetId)
+    if (!pack) {
+      throw new Error(`Model preset "${presetId}" does not require a pack download.`)
     }
 
-    this.downloading = run().finally(() => {
-      this.downloading = null
+    await this.runExclusiveTask(`部署模型 ${pack.displayName}`, async () => {
+      const stagingDir = join(this.dataRoot, `staging-model-${pack.id}-${Date.now()}`)
+      const zipPath = join(stagingDir, `${pack.id}.zip`)
+      const shaPath = join(stagingDir, `${pack.id}.sha256`)
+      const unpackDir = join(stagingDir, 'unpacked')
+
+      try {
+        mkdirSync(stagingDir, { recursive: true })
+        const zipUrl = RuntimeBootstrapManager.applyMirror(pack.zipUrl, mirrorPrefix)
+        this.log(`downloading model pack ${pack.id} from ${zipUrl}`)
+        onProgress({ phase: 'downloading', label: '0%', percent: 0 })
+
+        let expectedSha: string | null = null
+        if (pack.sha256Url) {
+          const shaUrl = RuntimeBootstrapManager.applyMirror(pack.sha256Url, mirrorPrefix)
+          try {
+            await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
+            expectedSha = RuntimeBootstrapManager.parseSha256Text(readFileSync(shaPath, 'utf8'))
+          } catch (err) {
+            this.log(`checksum file unavailable for ${pack.id} (${String(err)}), proceeding with archive verification`)
+          }
+        }
+
+        await RuntimeBootstrapManager.downloadToFile(zipUrl, zipPath, (pct) => {
+          onProgress({ phase: 'downloading', label: `${pct}%`, percent: pct })
+        })
+
+        if (expectedSha) {
+          onProgress({ phase: 'verifying', label: '校验 SHA-256' })
+          const actualSha = RuntimeBootstrapManager.computeSha256(zipPath)
+          if (actualSha !== expectedSha) {
+            throw new Error(`Model SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`)
+          }
+        }
+
+        onProgress({ phase: 'extracting', label: '部署模型' })
+        await RuntimeBootstrapManager.extractZipArchive(zipPath, unpackDir)
+
+        const modelContentDir = RuntimeBootstrapManager.findDirectoryContainingModelJson(unpackDir)
+        if (!modelContentDir) {
+          throw new Error(`Downloaded archive for "${pack.id}" contains no .model3.json`)
+        }
+
+        const targetModelDir = join(this.modelsDir, pack.folderName)
+        rmSync(targetModelDir, { recursive: true, force: true })
+        try {
+          renameSync(modelContentDir, targetModelDir)
+        } catch {
+          RuntimeBootstrapManager.copyDirectoryRecursive(modelContentDir, targetModelDir)
+        }
+
+        onProgress({ phase: 'done', label: '就绪', percent: 100 })
+        this.log(`model pack deployed -> ${targetModelDir}`)
+      } finally {
+        try {
+          rmSync(stagingDir, { recursive: true, force: true })
+        } catch {}
+      }
     })
-    return this.downloading
+
+    return pack
   }
 }
