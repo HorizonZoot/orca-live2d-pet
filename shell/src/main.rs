@@ -37,24 +37,30 @@ use windows::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_EXTENDED_FRAME_BOUNDS,
     DwmEnableBlurBehindWindow, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GW_OWNER, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    CallNextHookEx, DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
+use windows::core::PWSTR;
 use wry::http::{Response, StatusCode, header::CONTENT_TYPE};
 use wry::{WebViewBuilder, WebViewExtWindows};
 
@@ -71,6 +77,7 @@ static HOOK_RECT_T: AtomicI32 = AtomicI32::new(0);
 static HOOK_RECT_R: AtomicI32 = AtomicI32::new(0);
 static HOOK_RECT_B: AtomicI32 = AtomicI32::new(0);
 static HOOK_LAST_HOVER_HIT: AtomicBool = AtomicBool::new(false);
+static HOOK_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static HOOK_MODE_IS_ALWAYS: AtomicBool = AtomicBool::new(false);
 static HOOK_MODE_IS_NEVER: AtomicBool = AtomicBool::new(false);
 static HOOK_ZOOM_GRACE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -114,11 +121,23 @@ impl Default for UiPrefs {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PinPrefs {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    refresh_nonce: u64,
+}
+
 #[derive(Debug, Clone)]
 struct CliConfig {
     web_dir: PathBuf,
     state_file: Option<PathBuf>,
     prefs_file: Option<PathBuf>,
+    pin_file: Option<PathBuf>,
+    orca_data_dir: Option<PathBuf>,
     parent_pid: Option<u32>,
     smoke_test: bool,
     width: f64,
@@ -129,6 +148,8 @@ struct CliConfig {
 #[derive(Debug, Deserialize)]
 struct ControlState {
     #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
     click_mode: Option<ClickMode>,
     #[serde(default)]
     click_through: Option<bool>,
@@ -136,6 +157,93 @@ struct ControlState {
     orca_only: bool,
     #[serde(default)]
     visible: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileIndexDoc {
+    #[serde(rename = "activeProfileId")]
+    active_profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveViewDoc {
+    #[serde(rename = "activeView")]
+    active_view: Option<String>,
+}
+
+struct OrcaViewTracker {
+    data_dir: Option<PathBuf>,
+    index_mtime: Option<SystemTime>,
+    active_profile_id: String,
+    view_mtime: Option<SystemTime>,
+    active_view: String,
+    last_check: Instant,
+}
+
+impl OrcaViewTracker {
+    fn new(data_dir: Option<PathBuf>) -> Self {
+        let mut tracker = Self {
+            data_dir,
+            index_mtime: None,
+            active_profile_id: "local-default".into(),
+            view_mtime: None,
+            active_view: "terminal".into(),
+            last_check: Instant::now() - Duration::from_secs(10),
+        };
+        let _ = tracker.is_workspace_view();
+        tracker
+    }
+
+    fn is_workspace_view(&mut self) -> bool {
+        let Some(ref dir) = self.data_dir else {
+            return true;
+        };
+        if self.last_check.elapsed() < Duration::from_millis(75) {
+            return self.active_view == "terminal";
+        }
+        self.last_check = Instant::now();
+
+        let index_path = dir.join("orca-profile-index.json");
+        if let Ok(meta) = fs::metadata(&index_path) {
+            let mtime = meta.modified().ok();
+            if mtime.is_some() && mtime != self.index_mtime {
+                self.index_mtime = mtime;
+                if let Ok(raw) = fs::read_to_string(&index_path) {
+                    if let Ok(doc) = serde_json::from_str::<ProfileIndexDoc>(&raw) {
+                        if let Some(pid) = doc.active_profile_id {
+                            if !pid.is_empty() && pid != self.active_profile_id {
+                                self.active_profile_id = pid;
+                                self.view_mtime = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let view_path = dir
+            .join("profiles")
+            .join(&self.active_profile_id)
+            .join("active-view.json");
+        if let Ok(meta) = fs::metadata(&view_path) {
+            let mtime = meta.modified().ok();
+            if mtime.is_some() && mtime != self.view_mtime {
+                self.view_mtime = mtime;
+                if let Ok(raw) = fs::read_to_string(&view_path) {
+                    if let Ok(doc) = serde_json::from_str::<ActiveViewDoc>(&raw) {
+                        if let Some(view) = doc.active_view {
+                            if !view.is_empty() && view != self.active_view {
+                                eprintln!("[live2d-shell] orca activeView={view}");
+                                self.active_view = view;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.active_view == "terminal"
+    }
 }
 
 fn default_true() -> bool {
@@ -147,8 +255,15 @@ fn default_true() -> bool {
 enum IpcCommand {
     StartDrag,
     HitState { hit: bool },
+    MenuState { open: bool },
     WheelZoom { delta: f64 },
     ResetZoom,
+    SelectTarget {
+        mode: String,
+        #[serde(default)]
+        session_id: String,
+    },
+    RefreshSessions,
     Log { level: String, message: String },
     ProbeResult { ok: bool, detail: String },
     Quit,
@@ -158,6 +273,7 @@ enum IpcCommand {
 enum UserEvent {
     Ipc(String),
     WheelZoom { steps: f64 },
+    DismissMenu,
 }
 
 fn parse_args() -> CliConfig {
@@ -165,10 +281,13 @@ fn parse_args() -> CliConfig {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
+    let default_orca_dir = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("orca"));
     let mut cfg = CliConfig {
         web_dir: exe_dir.join("web"),
         state_file: None,
         prefs_file: None,
+        pin_file: None,
+        orca_data_dir: default_orca_dir,
         parent_pid: None,
         smoke_test: false,
         width: BASE_WIDTH,
@@ -186,7 +305,12 @@ fn parse_args() -> CliConfig {
             "--state-file" if i + 1 < args.len() => {
                 let p = PathBuf::from(&args[i + 1]);
                 cfg.prefs_file = p.parent().map(|d| d.join("pet-ui.json"));
+                cfg.pin_file = p.parent().map(|d| d.join("pet-pin.json"));
                 cfg.state_file = Some(p);
+                i += 2;
+            }
+            "--orca-data-dir" if i + 1 < args.len() => {
+                cfg.orca_data_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--parent-pid" if i + 1 < args.len() => {
@@ -249,6 +373,47 @@ fn save_prefs(path: Option<&Path>, prefs: &UiPrefs) {
     }
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = fs::write(p, json);
+    }
+}
+
+fn load_pin_prefs(path: Option<&Path>) -> PinPrefs {
+    let Some(p) = path else {
+        return PinPrefs {
+            mode: "workspace".into(),
+            session_id: String::new(),
+            refresh_nonce: 0,
+        };
+    };
+    let Ok(raw) = fs::read_to_string(p) else {
+        return PinPrefs {
+            mode: "workspace".into(),
+            session_id: String::new(),
+            refresh_nonce: 0,
+        };
+    };
+    let mut pin = serde_json::from_str::<PinPrefs>(&raw).unwrap_or_default();
+    if pin.mode.is_empty() {
+        pin.mode = "workspace".into();
+    }
+    pin
+}
+
+fn save_pin_prefs(path: Option<&Path>, pin: &PinPrefs) {
+    let Some(p) = path else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(pin) {
+        let tmp = p.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            if fs::rename(&tmp, p).is_err() {
+                let _ = fs::write(p, &json);
+            }
+        } else {
+            let _ = fs::write(p, &json);
+        }
     }
 }
 
@@ -436,24 +601,113 @@ fn get_window_rect_physical(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-fn is_orca_active(orca_hwnd: HWND, orca_pid: u32, self_hwnd: HWND, self_pid: u32) -> bool {
+fn process_exe_name_lower(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        Some(base.to_ascii_lowercase())
+    }
+}
+
+/// Detects transient region-screenshot / system HUD overlays (Win+Shift+S, Snipping Tool,
+/// Snipaste, PixPin, ShareX, WeChat/QQ/Feishu borderless topmost fullscreen snipping layer)
+/// so triggering a screenshot while viewing Orca never hides the pet.
+fn is_transient_capture_overlay(fg: HWND, fg_pid: u32) -> bool {
+    if let Some(exe) = process_exe_name_lower(fg_pid) {
+        if matches!(
+            exe.as_str(),
+            "screenclippinghost.exe"
+                | "snippingtool.exe"
+                | "snipaste.exe"
+                | "pixpin.exe"
+                | "sharex.exe"
+                | "picpick.exe"
+                | "fscapture.exe"
+                | "flameshot.exe"
+                | "shellexperiencehost.exe"
+                | "searchhost.exe"
+                | "textinputhost.exe"
+                | "gamebar.exe"
+                | "gamebarftserver.exe"
+        ) {
+            return true;
+        }
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) != 0 && (style & WS_CAPTION.0) == 0 {
+            let mut wr = RECT::default();
+            if GetWindowRect(fg, &mut wr).is_ok() {
+                let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+                    let ww = wr.right - wr.left;
+                    let wh = wr.bottom - wr.top;
+                    if ww >= (mw * 95 / 100) && wh >= (mh * 95 / 100) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `(should_show, in_capture_overlay)`.
+fn check_orca_visibility(
+    orca_hwnd: HWND,
+    orca_pid: u32,
+    self_hwnd: HWND,
+    self_pid: u32,
+    was_shown: bool,
+) -> (bool, bool) {
     unsafe {
         if !IsWindow(Some(orca_hwnd)).as_bool() || !IsWindowVisible(orca_hwnd).as_bool() {
-            return false;
+            return (false, false);
         }
         if IsIconic(orca_hwnd).as_bool() {
-            return false;
+            return (false, false);
         }
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
-            return false;
+            // Brief transitional state during Win+Shift+S / Alt+PrtSc focus handoff.
+            return (was_shown, was_shown);
         }
         if fg == orca_hwnd || fg == self_hwnd {
-            return true;
+            return (true, false);
         }
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        fg_pid == orca_pid || fg_pid == self_pid
+        if fg_pid == orca_pid || fg_pid == self_pid {
+            return (true, false);
+        }
+        if was_shown && is_transient_capture_overlay(fg, fg_pid) {
+            return (true, true);
+        }
+        (false, false)
     }
 }
 
@@ -470,45 +724,66 @@ fn update_hook_rect(sr: Option<RECT>) {
 /// (or in `never` drag mode, or within an active zoom gesture grace window) while
 /// passing Ctrl+Wheel over transparent blank space straight through to Orca.
 unsafe extern "system" fn mouse_ll_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if ncode >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL && HOOK_ACTIVE.load(Ordering::Relaxed) {
-        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        if ctrl_down {
+    if ncode >= 0 && HOOK_ACTIVE.load(Ordering::Relaxed) {
+        let msg_id = wparam.0 as u32;
+        if HOOK_MENU_OPEN.load(Ordering::Relaxed)
+            && matches!(msg_id, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+        {
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let x = info.pt.x;
-            let y = info.pt.y;
             let l = HOOK_RECT_L.load(Ordering::Relaxed);
             let t = HOOK_RECT_T.load(Ordering::Relaxed);
             let r = HOOK_RECT_R.load(Ordering::Relaxed);
             let b = HOOK_RECT_B.load(Ordering::Relaxed);
-            let in_rect = x >= l && x < r && y >= t && y < b;
-            if in_rect {
-                let over_body = HOOK_LAST_HOVER_HIT.load(Ordering::Relaxed);
-                let is_never = HOOK_MODE_IS_NEVER.load(Ordering::Relaxed);
-                let is_always = HOOK_MODE_IS_ALWAYS.load(Ordering::Relaxed);
-                let now_ms = now_epoch_ms();
-                let in_grace = now_ms < HOOK_ZOOM_GRACE_UNTIL_MS.load(Ordering::Relaxed);
-                let allow_zoom = if is_always {
-                    over_body || in_grace
-                } else if is_never {
-                    true
-                } else {
-                    over_body || in_grace
-                };
-                if allow_zoom {
-                    let wheel_delta = ((info.mouseData >> 16) as u16) as i16;
-                    let steps = (wheel_delta as f64) / 120.0;
-                    if steps.abs() > 0.01 {
-                        let sent = TL_HOOK_PROXY.with(|slot| {
-                            if let Some(proxy) = slot.borrow().as_ref() {
-                                proxy.send_event(UserEvent::WheelZoom { steps }).is_ok()
-                            } else {
-                                false
+            let in_rect = info.pt.x >= l && info.pt.x < r && info.pt.y >= t && info.pt.y < b;
+            if !in_rect {
+                TL_HOOK_PROXY.with(|slot| {
+                    if let Some(proxy) = slot.borrow().as_ref() {
+                        let _ = proxy.send_event(UserEvent::DismissMenu);
+                    }
+                });
+            }
+        }
+        if msg_id == WM_MOUSEWHEEL {
+            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl_down {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let x = info.pt.x;
+                let y = info.pt.y;
+                let l = HOOK_RECT_L.load(Ordering::Relaxed);
+                let t = HOOK_RECT_T.load(Ordering::Relaxed);
+                let r = HOOK_RECT_R.load(Ordering::Relaxed);
+                let b = HOOK_RECT_B.load(Ordering::Relaxed);
+                let in_rect = x >= l && x < r && y >= t && y < b;
+                if in_rect {
+                    let over_body = HOOK_LAST_HOVER_HIT.load(Ordering::Relaxed)
+                        || HOOK_MENU_OPEN.load(Ordering::Relaxed);
+                    let is_never = HOOK_MODE_IS_NEVER.load(Ordering::Relaxed);
+                    let is_always = HOOK_MODE_IS_ALWAYS.load(Ordering::Relaxed);
+                    let now_ms = now_epoch_ms();
+                    let in_grace = now_ms < HOOK_ZOOM_GRACE_UNTIL_MS.load(Ordering::Relaxed);
+                    let allow_zoom = if is_always {
+                        over_body || in_grace
+                    } else if is_never {
+                        true
+                    } else {
+                        over_body || in_grace
+                    };
+                    if allow_zoom {
+                        let wheel_delta = ((info.mouseData >> 16) as u16) as i16;
+                        let steps = (wheel_delta as f64) / 120.0;
+                        if steps.abs() > 0.01 {
+                            let sent = TL_HOOK_PROXY.with(|slot| {
+                                if let Some(proxy) = slot.borrow().as_ref() {
+                                    proxy.send_event(UserEvent::WheelZoom { steps }).is_ok()
+                                } else {
+                                    false
+                                }
+                            });
+                            if sent {
+                                HOOK_ZOOM_GRACE_UNTIL_MS.store(now_ms + 900, Ordering::Relaxed);
+                                // Consume Ctrl+Wheel so Orca does not simultaneously zoom.
+                                return LRESULT(1);
                             }
-                        });
-                        if sent {
-                            HOOK_ZOOM_GRACE_UNTIL_MS.store(now_ms + 900, Ordering::Relaxed);
-                            // Consume Ctrl+Wheel so Orca does not simultaneously zoom.
-                            return LRESULT(1);
                         }
                     }
                 }
@@ -600,6 +875,7 @@ fn main() {
     let web_dir = fs::canonicalize(&cfg.web_dir).unwrap_or_else(|_| cfg.web_dir.clone());
     let self_pid = std::process::id();
     let mut prefs = load_prefs(cfg.prefs_file.as_deref());
+    let mut pin_prefs = load_pin_prefs(cfg.pin_file.as_deref());
     let mut zoom = prefs.zoom;
     eprintln!(
         "[live2d-shell] start web_dir={} state_file={:?} parent_pid={:?} smoke_test={} click_mode={:?} zoom={zoom:.2}",
@@ -686,6 +962,9 @@ fn main() {
     let mut last_orca_lookup = Instant::now() - Duration::from_secs(10);
     let mut prefs_dirty_at: Option<Instant> = None;
     let mut orca_target: Option<(HWND, u32)> = None;
+    let mut view_tracker = OrcaViewTracker::new(cfg.orca_data_dir.clone());
+    let mut has_active_workspace = true;
+    let mut orca_fg_focused = true;
     let mut is_shown = true;
     let mut last_orca_rect: Option<RECT> = None;
     let mut manual_offset: Option<(i32, i32)> = match (prefs.offset_x, prefs.offset_y) {
@@ -694,6 +973,7 @@ fn main() {
     };
     let mut last_self_rect: Option<RECT> = None;
     let mut cursor_was_inside = false;
+    let mut menu_open = false;
     let mut dragging_until = Instant::now();
     let mut smoke_deadline = if cfg.smoke_test {
         Some(Instant::now() + Duration::from_secs(20))
@@ -737,7 +1017,7 @@ fn main() {
     let initial_show = if cfg.smoke_test || !orca_only {
         true
     } else if let Some((oh, op)) = orca_target {
-        is_orca_active(oh, op, hwnd, self_pid)
+        check_orca_visibility(oh, op, hwnd, self_pid, true).0 && view_tracker.is_workspace_view()
     } else {
         false
     };
@@ -750,7 +1030,15 @@ fn main() {
     }
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33));
+        let tick_interval_ms = if is_shown {
+            33
+        } else if orca_fg_focused {
+            75
+        } else {
+            240
+        };
+        *control_flow =
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(tick_interval_ms));
 
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) | Event::MainEventsCleared => {
@@ -775,8 +1063,8 @@ fn main() {
                     }
                 }
 
-                // ~30Hz loop: Orca scoping, window anchoring, global gaze, and smart alpha hit-probe.
-                if last_cursor_tick.elapsed() >= Duration::from_millis(33) {
+                // 30Hz when visible, throttled to ~4.5Hz when hidden in background.
+                if last_cursor_tick.elapsed() >= Duration::from_millis(tick_interval_ms) {
                     last_cursor_tick = Instant::now();
 
                     if orca_target
@@ -791,13 +1079,17 @@ fn main() {
                         }
                     }
 
-                    let should_show = if cfg.smoke_test || !orca_only {
-                        true
+                    let (orca_vis, in_capture_overlay) = if cfg.smoke_test || !orca_only {
+                        (true, false)
                     } else if let Some((oh, op)) = orca_target {
-                        is_orca_active(oh, op, hwnd, self_pid)
+                        check_orca_visibility(oh, op, hwnd, self_pid, is_shown)
                     } else {
-                        false
+                        (false, false)
                     };
+                    orca_fg_focused = orca_vis;
+                    let in_workspace_page =
+                        cfg.smoke_test || (view_tracker.is_workspace_view() && has_active_workspace);
+                    let should_show = orca_vis && in_workspace_page;
 
                     if should_show != is_shown {
                         is_shown = should_show;
@@ -813,21 +1105,25 @@ fn main() {
                             );
                         }
                         if is_shown {
-                            unsafe {
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    Some(HWND_TOPMOST),
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                                );
+                            if !in_capture_overlay {
+                                unsafe {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        Some(HWND_TOPMOST),
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                }
                             }
                             let _ = webview.evaluate_script(
                                 "window.__setPetActive && window.__setPetActive(true);",
                             );
                         } else {
+                            menu_open = false;
+                            HOOK_MENU_OPEN.store(false, Ordering::Relaxed);
                             HOOK_LAST_HOVER_HIT.store(false, Ordering::Relaxed);
                             let _ = webview.evaluate_script(
                                 "window.__setPetActive && window.__setPetActive(false);",
@@ -835,7 +1131,24 @@ fn main() {
                         }
                     }
 
-                    if is_shown {
+                    if menu_open {
+                        let esc_down =
+                            (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                        if esc_down {
+                            menu_open = false;
+                            HOOK_MENU_OPEN.store(false, Ordering::Relaxed);
+                            let _ = webview.evaluate_script(
+                                "window.__closeContextMenu && window.__closeContextMenu();",
+                            );
+                            if click_mode == ClickMode::Smart {
+                                cursor_was_inside = false;
+                                is_click_through = true;
+                                apply_ex_style(hwnd, true);
+                            }
+                        }
+                    }
+
+                    if is_shown && !in_capture_overlay {
                         if let Some((oh, _)) = orca_target {
                             if let (Some(or), Some(sr)) =
                                 (get_window_rect_physical(oh), get_window_rect_physical(hwnd))
@@ -930,7 +1243,16 @@ fn main() {
                                         )
                                     };
 
-                                    if click_mode == ClickMode::Smart
+                                    if menu_open {
+                                        if is_click_through {
+                                            is_click_through = false;
+                                            apply_ex_style(hwnd, false);
+                                        }
+                                        let js = format!(
+                                            "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});"
+                                        );
+                                        let _ = webview.evaluate_script(&js);
+                                    } else if click_mode == ClickMode::Smart
                                         && Instant::now() >= dragging_until
                                     {
                                         if inside {
@@ -947,11 +1269,16 @@ fn main() {
                                                     is_click_through = true;
                                                     apply_ex_style(hwnd, true);
                                                 }
+                                                let js = format!(
+                                                    "window.__onCursorLeave && window.__onCursorLeave();window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});"
+                                                );
+                                                let _ = webview.evaluate_script(&js);
+                                            } else {
+                                                let js = format!(
+                                                    "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});"
+                                                );
+                                                let _ = webview.evaluate_script(&js);
                                             }
-                                            let js = format!(
-                                                "window.__onGlobalCursor && window.__onGlobalCursor({gx:.3},{gy:.3});"
-                                            );
-                                            let _ = webview.evaluate_script(&js);
                                         }
                                     } else {
                                         let js = format!(
@@ -981,6 +1308,9 @@ fn main() {
                             if raw != last_state_raw && !raw.trim().is_empty() {
                                 if let Ok(ctrl) = serde_json::from_str::<ControlState>(&raw) {
                                     last_state_raw = raw.clone();
+                                    if let Some(ref ws_id) = ctrl.workspace_id {
+                                        has_active_workspace = !ws_id.is_empty();
+                                    }
                                     let next_mode = ctrl.click_mode.unwrap_or_else(|| {
                                         match ctrl.click_through {
                                             Some(true) => ClickMode::Always,
@@ -1001,6 +1331,11 @@ fn main() {
                                         eprintln!("[live2d-shell] click_mode={click_mode:?}");
                                         match click_mode {
                                             ClickMode::Always => {
+                                                menu_open = false;
+                                                HOOK_MENU_OPEN.store(false, Ordering::Relaxed);
+                                                let _ = webview.evaluate_script(
+                                                    "window.__closeContextMenu && window.__closeContextMenu();",
+                                                );
                                                 is_click_through = true;
                                                 apply_ex_style(hwnd, true);
                                             }
@@ -1009,8 +1344,10 @@ fn main() {
                                                 apply_ex_style(hwnd, false);
                                             }
                                             ClickMode::Smart => {
-                                                is_click_through = true;
-                                                apply_ex_style(hwnd, true);
+                                                if !menu_open {
+                                                    is_click_through = true;
+                                                    apply_ex_style(hwnd, true);
+                                                }
                                             }
                                         }
                                     }
@@ -1051,11 +1388,45 @@ fn main() {
                     eprintln!("[live2d-shell] zoom={zoom:.2} ({pct}%)");
                 }
             }
+            Event::UserEvent(UserEvent::DismissMenu) => {
+                if menu_open {
+                    menu_open = false;
+                    HOOK_MENU_OPEN.store(false, Ordering::Relaxed);
+                    let _ = webview.evaluate_script(
+                        "window.__closeContextMenu && window.__closeContextMenu();",
+                    );
+                    if click_mode == ClickMode::Smart {
+                        cursor_was_inside = false;
+                        is_click_through = true;
+                        apply_ex_style(hwnd, true);
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::Ipc(body)) => {
                 match serde_json::from_str::<IpcCommand>(&body) {
+                    Ok(IpcCommand::MenuState { open }) => {
+                        menu_open = open && click_mode != ClickMode::Always;
+                        HOOK_MENU_OPEN.store(menu_open, Ordering::Relaxed);
+                        if menu_open {
+                            if is_click_through {
+                                is_click_through = false;
+                                apply_ex_style(hwnd, false);
+                            }
+                        } else if click_mode == ClickMode::Smart {
+                            cursor_was_inside = false;
+                            HOOK_LAST_HOVER_HIT.store(false, Ordering::Relaxed);
+                            if !is_click_through {
+                                is_click_through = true;
+                                apply_ex_style(hwnd, true);
+                            }
+                        }
+                    }
                     Ok(IpcCommand::HitState { hit }) => {
                         HOOK_LAST_HOVER_HIT.store(hit, Ordering::Relaxed);
-                        if click_mode == ClickMode::Smart && Instant::now() >= dragging_until {
+                        if click_mode == ClickMode::Smart
+                            && !menu_open
+                            && Instant::now() >= dragging_until
+                        {
                             let want_ct = !hit;
                             if want_ct != is_click_through {
                                 is_click_through = want_ct;
@@ -1099,6 +1470,27 @@ fn main() {
                             eprintln!("[live2d-shell] zoom reset -> 1.00 (100%)");
                         }
                     }
+                    Ok(IpcCommand::SelectTarget { mode, session_id }) => {
+                        pin_prefs.mode = if mode == "session" && !session_id.is_empty() {
+                            "session".into()
+                        } else {
+                            "workspace".into()
+                        };
+                        pin_prefs.session_id = if pin_prefs.mode == "session" {
+                            session_id
+                        } else {
+                            String::new()
+                        };
+                        save_pin_prefs(cfg.pin_file.as_deref(), &pin_prefs);
+                        eprintln!(
+                            "[live2d-shell] select-target mode={} session={}",
+                            pin_prefs.mode, pin_prefs.session_id
+                        );
+                    }
+                    Ok(IpcCommand::RefreshSessions) => {
+                        pin_prefs.refresh_nonce = now_epoch_ms();
+                        save_pin_prefs(cfg.pin_file.as_deref(), &pin_prefs);
+                    }
                     Ok(IpcCommand::StartDrag) => {
                         if click_mode != ClickMode::Always {
                             if is_click_through {
@@ -1113,6 +1505,10 @@ fn main() {
                         eprintln!("[live2d-web:{level}] {message}");
                     }
                     Ok(IpcCommand::ProbeResult { ok, detail }) => {
+                        let pct = (zoom * 100.0).round() as i32;
+                        let _ = webview.evaluate_script(&format!(
+                            "window.__syncZoomPct && window.__syncZoomPct({pct});"
+                        ));
                         eprintln!("[live2d-shell] PROBE ok={ok} detail={detail}");
                         if cfg.smoke_test {
                             std::process::exit(if ok { 0 } else { 1 });

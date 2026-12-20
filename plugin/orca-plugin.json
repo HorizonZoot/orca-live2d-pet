@@ -17,9 +17,54 @@
     },
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "settings:own"
     }
   ],
   "contributes": {
+    "settings": [
+      {
+        "key": "persona",
+        "title": "台词人设",
+        "description": "切换桌宠在待机、思考、等待确认、完成及点触互动时的性格台词（实时生效）。",
+        "type": "string",
+        "default": "healing",
+        "enum": ["healing", "tsundere", "genki", "airhead", "kuudere", "yandere"]
+      },
+      {
+        "key": "maxFps",
+        "title": "渲染帧率上限 (FPS)",
+        "description": "限制 Live2D 骨骼与画面刷新率（默认 30 FPS 更省显卡，60 FPS 更丝滑）。",
+        "type": "integer",
+        "default": 30,
+        "enum": [30, 60]
+      },
+      {
+        "key": "enableSing",
+        "title": "思考时进入唱歌动画",
+        "description": "开启后，当任务连续思考达到设定秒数时自动切入 ds-h-v3 唱歌循环与同步歌词。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "singDelaySec",
+        "title": "思考入唱等待秒数",
+        "description": "进入思考状态多少秒后开始唱歌（设为 0 则一思考立即开唱）。",
+        "type": "integer",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 180
+      },
+      {
+        "key": "badgeVisibility",
+        "title": "脚边状态角标",
+        "description": "控制角色脚边黑底状态胶囊的显示方式（默认隐藏，避免遮挡模型脚部）。",
+        "type": "string",
+        "default": "off",
+        "enum": ["off", "hover", "always"]
+      }
+    ],
     "events": [
       {
         "on": "agent.status.changed"

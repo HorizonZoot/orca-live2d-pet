@@ -1,11 +1,21 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, renameSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, watch, writeFileSync, existsSync, type FSWatcher } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 type PetState = 'idle' | 'thinking' | 'waiting' | 'done' | 'error'
 type ClickMode = 'smart' | 'always' | 'never'
+type TargetMode = 'workspace' | 'session'
+type BadgeVisibility = 'off' | 'hover' | 'always'
+
+interface PetSettings {
+  persona: string
+  maxFps: number
+  enableSing: boolean
+  singDelaySec: number
+  badgeVisibility: BadgeVisibility
+}
 
 interface WorkspaceBucket {
   panes: Map<string, PetState>
@@ -17,14 +27,46 @@ interface WorkspaceBucket {
   holdingDone: boolean
 }
 
+interface SessionSummary {
+  id: string
+  workspaceId: string
+  workspaceName: string
+  agent: string
+  title: string
+  state: PetState
+  updatedAt: number
+}
+
+interface PinConfig {
+  mode?: TargetMode
+  session_id?: string
+  refresh_nonce?: number
+}
+
 const DONE_HOLD_MS = 3500
 const UNASSIGNED_WS = '__unassigned__'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const POC_ROOT = resolve(HERE, '..', '..')
-const SHELL_EXE = join(POC_ROOT, 'shell', 'target', 'debug', 'orca-live2d-pet-shell.exe')
+const SHELL_RELEASE_EXE = join(POC_ROOT, 'shell', 'target', 'release', 'orca-live2d-pet-shell.exe')
+const SHELL_DEBUG_EXE = join(POC_ROOT, 'shell', 'target', 'debug', 'orca-live2d-pet-shell.exe')
 const WEB_DIR = join(POC_ROOT, 'web')
 const STATE_DIR = join(POC_ROOT, 'runtime')
 const STATE_FILE = join(STATE_DIR, 'pet-state.json')
+const PIN_FILE = join(STATE_DIR, 'pet-pin.json')
+
+const VALID_PERSONAS = new Set(['healing', 'tsundere', 'genki', 'airhead', 'kuudere', 'yandere'])
+
+function resolveShellExe(): string | null {
+  if (existsSync(SHELL_RELEASE_EXE)) return SHELL_RELEASE_EXE
+  if (existsSync(SHELL_DEBUG_EXE)) return SHELL_DEBUG_EXE
+  return null
+}
+
+function resolveOrcaDataDir(): string {
+  if (process.env.APPDATA) return join(process.env.APPDATA, 'orca')
+  const home = process.env.USERPROFILE || process.env.HOME || ''
+  return home ? join(home, 'AppData', 'Roaming', 'orca') : ''
+}
 
 const PRIORITY: Record<PetState, number> = {
   idle: 0,
@@ -44,8 +86,68 @@ let visible = true
 let clickMode: ClickMode = 'smart'
 let orcaOnly = true
 let syncSeq = 0
+let targetMode: TargetMode = 'workspace'
+let pinnedSessionId = ''
+let lastRefreshNonce = 0
+let pinWatcher: FSWatcher | null = null
+let pinPollTimer: ReturnType<typeof setInterval> | null = null
+let petSettings: PetSettings = {
+  persona: 'healing',
+  maxFps: 30,
+  enableSing: true,
+  singDelaySec: 15,
+  badgeVisibility: 'off'
+}
+
+function normalizeSettings(raw: Record<string, unknown> | null | undefined): PetSettings {
+  const r = raw ?? {}
+  const persona = typeof r.persona === 'string' && VALID_PERSONAS.has(r.persona) ? r.persona : 'healing'
+  const maxFps = r.maxFps === 60 ? 60 : 30
+  const enableSing = typeof r.enableSing === 'boolean' ? r.enableSing : true
+  const rawDelay = typeof r.singDelaySec === 'number' && Number.isFinite(r.singDelaySec) ? Math.round(r.singDelaySec) : 15
+  const singDelaySec = Math.max(0, Math.min(180, rawDelay))
+  const badgeVisibility: BadgeVisibility =
+    r.badgeVisibility === 'hover' || r.badgeVisibility === 'always' ? r.badgeVisibility : 'off'
+  return { persona, maxFps, enableSing, singDelaySec, badgeVisibility }
+}
 
 const buckets = new Map<string, WorkspaceBucket>()
+const sessions = new Map<string, SessionSummary>()
+const workspaceNames = new Map<string, string>()
+const historyTitles = new Map<string, string>()
+
+function cleanSessionKeyAliases(rawId: string): string[] {
+  const aliases = [rawId]
+  const base = rawId.split(/[\\/]/).pop()?.replace(/\.jsonl$/i, '') ?? ''
+  if (base && base !== rawId) aliases.push(base)
+  const uuidMatch = base.match(/_([0-9a-f]{8}-[0-9a-f-]{27})$/i)
+  if (uuidMatch?.[1]) aliases.push(uuidMatch[1])
+  return aliases
+}
+
+function lookupHistoryTitle(key: string): string | undefined {
+  for (const alias of cleanSessionKeyAliases(key)) {
+    const found = historyTitles.get(alias)
+    if (found) return found
+  }
+  return undefined
+}
+
+function formatFallbackTitle(key: string): string {
+  const base = key.split(/[\\/]/).pop()?.replace(/\.jsonl$/i, '') ?? key
+  const tsUuid = base.match(/^(\d{4}-\d{2}-\d{2})T[\d-]+Z_([0-9a-f]{8})/i)
+  if (tsUuid) return `#${tsUuid[2]} (${tsUuid[1]})`
+  return base.slice(0, 18)
+}
+
+function resolveSessionTitle(key: string, explicitTitle?: string | null, prevTitle?: string): string {
+  const trimmed = explicitTitle?.trim()
+  if (trimmed && !trimmed.includes(':\\') && !trimmed.startsWith('/')) return trimmed
+  const fromHistory = lookupHistoryTitle(key)
+  if (fromHistory) return fromHistory
+  if (prevTitle && !prevTitle.includes(':\\') && !prevTitle.startsWith('C:\\')) return prevTitle
+  return formatFallbackTitle(key)
+}
 
 function getBucket(wsId: string): WorkspaceBucket {
   let b = buckets.get(wsId)
@@ -109,13 +211,40 @@ function scheduleDoneRelease(orca: OrcaWorkerApi, wsId: string, bucket: Workspac
     for (const [k, v] of bucket.panes.entries()) {
       if (v === 'done') bucket.panes.delete(k)
     }
-    if (activeWorkspaceId === wsId) {
+    if (activeWorkspaceId === wsId || targetMode === 'session') {
       publishActiveWorkspace(orca)
     }
   }, DONE_HOLD_MS)
 }
 
-function writePetState(state: PetState, agent: string, wsId: string | null, wsName: string): void {
+function buildOrderedSessions(): SessionSummary[] {
+  const list = [...sessions.values()]
+  list.sort((a, b) => {
+    const aInActive =
+      a.workspaceId === activeWorkspaceId ||
+      Boolean(activeWorkspaceName && a.workspaceName === activeWorkspaceName)
+        ? 0
+        : 1
+    const bInActive =
+      b.workspaceId === activeWorkspaceId ||
+      Boolean(activeWorkspaceName && b.workspaceName === activeWorkspaceName)
+        ? 0
+        : 1
+    if (aInActive !== bInActive) return aInActive - bInActive
+    if (PRIORITY[b.state] !== PRIORITY[a.state]) return PRIORITY[b.state] - PRIORITY[a.state]
+    return b.updatedAt - a.updatedAt
+  })
+  return list.slice(0, 24)
+}
+
+function writePetState(
+  state: PetState,
+  agent: string,
+  wsId: string | null,
+  wsName: string,
+  targetKey: string,
+  displayLabel: string
+): void {
   lastState = state
   lastAgent = agent
   const payload = JSON.stringify({
@@ -123,6 +252,12 @@ function writePetState(state: PetState, agent: string, wsId: string | null, wsNa
     agent,
     workspace_id: wsId ?? '',
     workspace_name: wsName,
+    target_mode: targetMode,
+    pinned_session_id: pinnedSessionId,
+    target_key: targetKey,
+    display_label: displayLabel,
+    sessions: buildOrderedSessions(),
+    settings: petSettings,
     click_mode: clickMode,
     orca_only: orcaOnly,
     visible,
@@ -142,15 +277,40 @@ function writePetState(state: PetState, agent: string, wsId: string | null, wsNa
   }
 }
 
+function savePinConfig(mode: TargetMode, sessionId: string): void {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true })
+    const payload = JSON.stringify({
+      mode,
+      session_id: sessionId,
+      refresh_nonce: lastRefreshNonce
+    })
+    const tmpFile = `${PIN_FILE}.tmp`
+    writeFileSync(tmpFile, payload, 'utf8')
+    try {
+      renameSync(tmpFile, PIN_FILE)
+    } catch {
+      writeFileSync(PIN_FILE, payload, 'utf8')
+    }
+  } catch {
+    // Ignore persistence errors.
+  }
+}
+
 async function updateStatusBar(orca: OrcaWorkerApi): Promise<void> {
   try {
     const modeLabel = !visible ? 'off' : clickMode === 'smart' ? '智能穿透' : clickMode === 'always' ? '全穿透' : '拖动'
-    const wsTag = activeWorkspaceName ? ` [${activeWorkspaceName}]` : ''
+    const pinned = targetMode === 'session' ? sessions.get(pinnedSessionId) : undefined
+    const scopeTag = pinned
+      ? ` [📌${pinned.agent || '会话'}:${(pinned.title || pinned.id).slice(0, 14)}]`
+      : activeWorkspaceName
+        ? ` [${activeWorkspaceName}]`
+        : ''
     await orca.host.call('statusBar.update', {
       id: 'pet-toggle',
-      text: visible ? `Live2D: ${lastState}${wsTag} (${modeLabel})` : 'Live2D: off',
+      text: visible ? `Live2D: ${lastState}${scopeTag} (${modeLabel})` : 'Live2D: off',
       tooltip: visible
-        ? `当前工作区：${activeWorkspaceName || '未聚焦'} · 点击切换：智能穿透 → 全穿透 → 隐藏 · Ctrl+滚轮缩放`
+        ? `${pinned ? `已固定会话：${pinned.title || pinned.id}` : `跟随工作区：${activeWorkspaceName || '未聚焦'}`} · 右键角色切换会话 · 点击状态栏切换穿透/隐藏`
         : '点击显示 Live2D 桌宠',
       tone:
         lastState === 'waiting'
@@ -171,9 +331,27 @@ async function updateStatusBar(orca: OrcaWorkerApi): Promise<void> {
 
 function publishActiveWorkspace(orca: OrcaWorkerApi): void {
   const wsId = activeWorkspaceId
+  if (targetMode === 'session' && pinnedSessionId) {
+    const rec = sessions.get(pinnedSessionId)
+    if (rec) {
+      const shortTitle = (rec.title || rec.id.slice(0, 8)).slice(0, 18)
+      const prefix = rec.agent ? `${rec.agent}: ` : ''
+      const displayLabel = `📌 ${prefix}${shortTitle}`
+      writePetState(
+        rec.state,
+        displayLabel,
+        rec.workspaceId,
+        rec.workspaceName || activeWorkspaceName,
+        `session:${rec.id}`,
+        displayLabel
+      )
+      void updateStatusBar(orca)
+      return
+    }
+  }
   const state = computeWorkspaceState(wsId)
   const label = activeWorkspaceName || ''
-  writePetState(state, label, wsId, label)
+  writePetState(state, label, wsId, label, `workspace:${wsId ?? ''}`, label)
   void updateStatusBar(orca)
 }
 
@@ -192,6 +370,9 @@ async function syncFocusedWorkspace(
   if (!wsId) {
     publishActiveWorkspace(orca)
     return
+  }
+  if (wsId && wsName) {
+    workspaceNames.set(wsId, wsName)
   }
   const bucket = getBucket(wsId)
   // If user just switched into a workspace that finished in the background, surface `done` for DONE_HOLD_MS.
@@ -216,6 +397,18 @@ async function syncFocusedWorkspace(
       const key = a.terminalId || a.sessionId || a.title || `${a.agent ?? 'agent'}:${liveKeys.size}`
       liveKeys.add(key)
       const mapped = mapState(a.state)
+      const prevSession = sessions.get(key)
+      const preservedState: PetState =
+        mapped === 'done' && prevSession?.state === 'error' ? 'error' : mapped
+      sessions.set(key, {
+        id: key,
+        workspaceId: wsId,
+        workspaceName: wsName || workspaceNames.get(wsId) || '',
+        agent: a.agent ?? prevSession?.agent ?? '',
+        title: resolveSessionTitle(key, a.title || a.task?.title, prevSession?.title),
+        state: preservedState,
+        updatedAt: a.stateStartedAt || prevSession?.updatedAt || Date.now()
+      })
       if (mapped === 'thinking' || mapped === 'waiting') hasWorkingOrWaiting = true
       if (mapped !== 'done') {
         bucket.panes.set(key, mapped)
@@ -223,6 +416,17 @@ async function syncFocusedWorkspace(
         bucket.panes.set(key, 'done')
       } else if (bucket.panes.get(key) !== 'error') {
         bucket.panes.delete(key)
+      }
+    }
+    // Remove closed sessions belonging to this workspace.
+    for (const [sid, rec] of [...sessions.entries()]) {
+      if (rec.workspaceId === wsId && !liveKeys.has(sid)) {
+        sessions.delete(sid)
+        if (targetMode === 'session' && pinnedSessionId === sid) {
+          targetMode = 'workspace'
+          pinnedSessionId = ''
+          savePinConfig('workspace', '')
+        }
       }
     }
     // Remove stale panes (including boot `__ws_status__`) no longer present in `agents.list`.
@@ -271,6 +475,7 @@ function handleAgentStatusChanged(
     paneKey: string
     terminalId?: string
     sessionId?: string
+    title?: string
     state: 'working' | 'blocked' | 'waiting' | 'done'
     mainAgent?: {
       state: 'working' | 'blocked' | 'waiting' | 'done'
@@ -284,9 +489,26 @@ function handleAgentStatusChanged(
   bucket.panes.delete('__ws_status__')
   if (payload.paneKey !== paneId) {
     bucket.panes.delete(payload.paneKey)
+    sessions.delete(payload.paneKey)
   }
   const rawState = payload.mainAgent?.state ?? payload.state
   const mapped = mapState(rawState, payload.mainAgent?.outcome)
+
+  const prevRec = sessions.get(paneId)
+  const wsName =
+    (wsId === activeWorkspaceId ? activeWorkspaceName : '') ||
+    workspaceNames.get(wsId) ||
+    prevRec?.workspaceName ||
+    ''
+  sessions.set(paneId, {
+    id: paneId,
+    workspaceId: wsId,
+    workspaceName: wsName,
+    agent: prevRec?.agent ?? '',
+    title: resolveSessionTitle(paneId, payload.title, prevRec?.title),
+    state: mapped,
+    updatedAt: Date.now()
+  })
 
   if (mapped === 'thinking' || mapped === 'waiting') {
     clearBucketTimer(bucket)
@@ -309,23 +531,125 @@ function handleAgentStatusChanged(
     bucket.panes.delete(paneId)
   }
 
-  if (wsId === activeWorkspaceId || (activeWorkspaceId === null && wsId === UNASSIGNED_WS)) {
+  if (
+    targetMode === 'session' ||
+    wsId === activeWorkspaceId ||
+    (activeWorkspaceId === null && wsId === UNASSIGNED_WS)
+  ) {
     publishActiveWorkspace(orca)
+  }
+}
+
+async function refreshAllWorkspaceSessions(orca: OrcaWorkerApi): Promise<void> {
+  try {
+    if (orca.host.has('agent.listSessions')) {
+      const hist = await orca.host.call('agent.listSessions', { limit: 100 })
+      for (const item of hist.sessions) {
+        const t = item.title?.trim()
+        if (!t) continue
+        for (const alias of cleanSessionKeyAliases(item.sessionId)) {
+          historyTitles.set(alias, t)
+        }
+      }
+    }
+  } catch {
+    // Optional title enrichment only.
+  }
+
+  try {
+    const wsList = await orca.host.call('workspace.list', { includeStatus: true })
+    for (const w of wsList.workspaces) {
+      workspaceNames.set(w.id, w.name)
+    }
+    for (const w of wsList.workspaces.slice(0, 16)) {
+      try {
+        const listed = await orca.host.call('agents.list', { workspaceId: w.id })
+        const liveIds = new Set<string>()
+        for (const a of listed.agents) {
+          const key = a.terminalId || a.sessionId || a.title || `${a.agent ?? 'agent'}:${liveIds.size}`
+          liveIds.add(key)
+          const mapped = mapState(a.state)
+          const prev = sessions.get(key)
+          sessions.set(key, {
+            id: key,
+            workspaceId: w.id,
+            workspaceName: w.name,
+            agent: a.agent ?? prev?.agent ?? '',
+            title: resolveSessionTitle(key, a.title || a.task?.title, prev?.title),
+            state: mapped === 'done' && prev?.state === 'error' ? 'error' : mapped,
+            updatedAt: a.stateStartedAt || prev?.updatedAt || Date.now()
+          })
+        }
+        for (const [sid, rec] of [...sessions.entries()]) {
+          if (rec.workspaceId === w.id && !liveIds.has(sid)) {
+            sessions.delete(sid)
+            if (targetMode === 'session' && pinnedSessionId === sid) {
+              targetMode = 'workspace'
+              pinnedSessionId = ''
+              savePinConfig('workspace', '')
+            }
+          }
+        }
+      } catch {
+        // Ignore workspaces without accessible agent lists.
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+let lastPinRaw = ''
+function applyPinFile(orca: OrcaWorkerApi): void {
+  if (!existsSync(PIN_FILE)) return
+  let raw = ''
+  try {
+    raw = readFileSync(PIN_FILE, 'utf8')
+  } catch {
+    return
+  }
+  if (!raw.trim() || raw === lastPinRaw) return
+  try {
+    const parsed = JSON.parse(raw) as PinConfig
+    lastPinRaw = raw
+    const nextMode: TargetMode = parsed.mode === 'session' && parsed.session_id ? 'session' : 'workspace'
+    const nextSession = nextMode === 'session' ? String(parsed.session_id ?? '') : ''
+    const nonce = typeof parsed.refresh_nonce === 'number' ? parsed.refresh_nonce : lastRefreshNonce
+    const changed = nextMode !== targetMode || nextSession !== pinnedSessionId
+    targetMode = nextMode
+    pinnedSessionId = nextSession
+    if (nonce !== lastRefreshNonce) {
+      lastRefreshNonce = nonce
+      void refreshAllWorkspaceSessions(orca).then(() => publishActiveWorkspace(orca))
+      return
+    }
+    if (changed) {
+      orca.log(`target switched -> mode=${targetMode} session=${pinnedSessionId || '(none)'}`)
+      if (targetMode === 'session' && !sessions.has(pinnedSessionId)) {
+        void refreshAllWorkspaceSessions(orca).then(() => publishActiveWorkspace(orca))
+      } else {
+        publishActiveWorkspace(orca)
+      }
+    }
+  } catch {
+    // Wait for next complete write.
   }
 }
 
 function startShell(orca: OrcaWorkerApi): void {
   if (child && child.exitCode === null) return
-  if (!existsSync(SHELL_EXE)) {
-    orca.log(`shell exe not built yet: ${SHELL_EXE}`)
+  const shellExe = resolveShellExe()
+  if (!shellExe) {
+    orca.log(`shell exe not built yet: ${SHELL_RELEASE_EXE}`)
     return
   }
-  writePetState(lastState, lastAgent, activeWorkspaceId, activeWorkspaceName)
-  const proc = spawn(
-    SHELL_EXE,
-    ['--web-dir', WEB_DIR, '--state-file', STATE_FILE, '--parent-pid', String(process.pid)],
-    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: false }
-  )
+  publishActiveWorkspace(orca)
+  const orcaDataDir = resolveOrcaDataDir()
+  const args = ['--web-dir', WEB_DIR, '--state-file', STATE_FILE, '--parent-pid', String(process.pid)]
+  if (orcaDataDir) {
+    args.push('--orca-data-dir', orcaDataDir)
+  }
+  const proc = spawn(shellExe, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: false })
   proc.stderr?.on('data', (chunk: Buffer) => {
     const line = chunk.toString('utf8').trim()
     if (line) orca.log(line)
@@ -336,8 +660,7 @@ function startShell(orca: OrcaWorkerApi): void {
       child = null
       if (visible) {
         visible = false
-        writePetState(lastState, lastAgent, activeWorkspaceId, activeWorkspaceName)
-        void updateStatusBar(orca)
+        publishActiveWorkspace(orca)
       }
     }
   })
@@ -395,10 +718,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  // Seed initial unread completions from all workspaces so switching into one immediately shows `done`.
+  // Load & subscribe to plugin settings (`settings:own`).
+  try {
+    const rawSettings = await orca.settings.get()
+    petSettings = normalizeSettings(rawSettings)
+  } catch {
+    // Fall back to defaults if settings store is not yet ready.
+  }
+  orca.settings.onDidChange(() => {
+    void orca.settings
+      .get()
+      .then((raw) => {
+        petSettings = normalizeSettings(raw)
+        publishActiveWorkspace(orca)
+      })
+      .catch(() => {})
+  })
+
+  // Seed initial unread completions & open sessions from workspaces.
   try {
     const wsList = await orca.host.call('workspace.list', { includeStatus: true })
     for (const w of wsList.workspaces) {
+      workspaceNames.set(w.id, w.name)
       if (!w.status) continue
       const bucket = getBucket(w.id)
       if (w.status.state === 'done' && w.status.unread) bucket.unreadDone = true
@@ -408,6 +749,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   } catch {
     // Non-fatal.
   }
+
+  await refreshAllWorkspaceSessions(orca)
+  mkdirSync(STATE_DIR, { recursive: true })
+  applyPinFile(orca)
+  try {
+    pinWatcher = watch(STATE_DIR, (_event, filename) => {
+      if (!filename || filename.startsWith('pet-pin.json')) {
+        applyPinFile(orca)
+      }
+    })
+    pinWatcher.unref()
+  } catch {
+    // Fallback poll covers platforms where fs.watch misses atomic renames.
+  }
+  pinPollTimer = setInterval(() => applyPinFile(orca), 600)
+  pinPollTimer.unref()
 
   // Initial focused workspace read.
   try {
@@ -421,9 +778,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export function deactivate(): void {
+  if (pinWatcher) {
+    try {
+      pinWatcher.close()
+    } catch {}
+    pinWatcher = null
+  }
+  if (pinPollTimer) {
+    clearInterval(pinPollTimer)
+    pinPollTimer = null
+  }
   for (const bucket of buckets.values()) {
     clearBucketTimer(bucket)
   }
   buckets.clear()
+  sessions.clear()
   stopShell()
 }
