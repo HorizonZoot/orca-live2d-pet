@@ -1,0 +1,20 @@
+# Rust build artifacts
+/shell/target/
+
+# Runtime state, logs, captures, downloaded archives
+/runtime/
+*.log
+*.tmp
+
+# Orca generated host typings & local dependencies
+/plugin/.orca/
+node_modules/
+
+# Downloaded Live2D binary model packs (distributed via GitHub Releases)
+/web/models/*/
+
+# Editor / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

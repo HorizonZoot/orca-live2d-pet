@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "live2d-pet-poc",
+  "name": "Live2D Pet PoC (Option B)",
+  "version": "0.1.0",
+  "description": "Local Option B feasibility PoC: spawns a transparent WebView2 Live2D overlay window, syncs per-workspace Orca agent states, and supports Ctrl+Wheel zoom.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-pet",
+        "title": "Live2D Pet PoC: Toggle Overlay"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pet-toggle",
+        "text": "Live2D PoC",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Toggle transparent Live2D overlay window (PoC)",
+        "command": "toggle-pet"
+      }
+    ]
+  }
+}
