@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "live2d-pet",
   "name": "Live2D Pet",
-  "version": "0.1.3",
-  "description": "Orca desktop Live2D companion plugin adapted from ccgui-plugin-live2d-pets: mirrors workspace & session agent states in a transparent click-through overlay, with proximity gaze tracking, tap interactions, 6 personas, and built-in/one-click downloadable models.",
+  "version": "0.1.4",
+  "description": "Transparent click-through Live2D desktop companion for Orca (Windows 10/11), adapted from ccgui-plugin-live2d-pets: mirrors workspace/session agent states with gaze tracking, touch reactions, 6 personas, and built-in/on-demand models (first launch downloads a ~1 MB SHA-256-verified overlay shell via the status bar). 透明穿透 Live2D 桌面伙伴：实时同步工作区/会话状态、近场眼神跟随、点触互动与 6 套人设，首次点击底部状态栏一键下载校验约 1 MB 悬浮窗外壳后即可启用。",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.jpg",
@@ -37,8 +37,8 @@
     "settings": [
       {
         "key": "modelPreset",
-        "title": "模型选择（选即切换 / 自动下载部署）",
-        "description": "内置 5 款 Live2D 官方免费示例经 CDN 直载（零体积）；选择 ds-h-v3 / GPT / Gemini / Claude 社区模型时将自动从原项目 Release 下载、校验并部署到本地目录；选择 custom 时使用下方自定义路径。",
+        "title": "Model Selection / 模型选择（选即切换 / 自动下载部署）",
+        "description": "5 built-in Live2D CDN samples load instantly (zero download); selecting ds-h-v3 / GPT / Gemini / Claude auto-downloads, SHA-256 verifies, and deploys from upstream releases; choose custom for local path or https:// URL. 内置 5 款 Live2D 官方示例经 CDN 直载；选择社区模型将自动下载校验并部署；选 custom 可使用自定义路径。",
         "type": "string",
         "default": "hiyori",
         "enum": [
@@ -54,54 +54,61 @@
           "custom"
         ],
         "enumLabels": [
-          "Hiyori（百瀬ひより · Live2D 官方示例）",
-          "Haru（春 · Live2D 官方示例）",
-          "Mao（Live2D 官方示例）",
-          "Mark（Live2D 官方示例）",
-          "Natori（Live2D 官方示例）",
-          "大肥鱼 ds-h-v3（自动下载部署 · 含唱歌循环）",
-          "GPT · 白发龙角与云朵（自动下载部署）",
-          "Gemini · 紫发猫耳与星星（自动下载部署）",
-          "Claude · 橙发读书（自动下载部署）",
-          "自定义本地路径 / URL"
+          "Hiyori (Live2D Official Sample / 官方示例)",
+          "Haru (Live2D Official Sample / 官方示例)",
+          "Mao (Live2D Official Sample / 官方示例)",
+          "Mark (Live2D Official Sample / 官方示例)",
+          "Natori (Live2D Official Sample / 官方示例)",
+          "大肥鱼 ds-h-v3 (Auto-download · Singing Loop / 自动下载 · 含唱歌循环)",
+          "GPT · Dragon Horns & Cloud (Auto-download / 自动下载部署)",
+          "Gemini · Cat Ears & Stars (Auto-download / 自动下载部署)",
+          "Claude · Reading (Auto-download / 自动下载部署)",
+          "Custom Local Path or HTTPS URL / 自定义本地路径或 URL"
         ]
       },
       {
         "key": "customModelPath",
-        "title": "自定义模型路径 / URL",
-        "description": "当上方「模型选择」设为 custom 时生效；可填本地 .model3.json 文件、模型目录路径或 https:// 远程模型地址。",
+        "title": "Custom Model Path or URL / 自定义模型路径 / URL",
+        "description": "Used when Model Selection is set to custom: local .model3.json file, model folder path, or https:// remote URL. 当模型选择为 custom 时生效，支持本地 .model3.json、模型目录或 https:// 地址。",
         "type": "string",
         "default": "",
         "placeholder": "D:\\Models\\MyPet\\MyPet.model3.json"
       },
       {
         "key": "persona",
-        "title": "台词人设",
-        "description": "切换桌宠在待机、思考、等待确认、完成及点触互动时的性格台词（实时生效）。",
+        "title": "Dialogue Persona / 台词人设",
+        "description": "Character personality for idle, thinking, waiting, done, and tap bubbles (live update). 切换桌宠在各状态及点触互动时的性格台词（实时生效）。",
         "type": "string",
         "default": "healing",
         "enum": ["healing", "tsundere", "genki", "airhead", "kuudere", "yandere"],
-        "enumLabels": ["温柔治愈", "傲娇", "元气", "天然呆", "三无", "病娇"]
+        "enumLabels": [
+          "Healing / 温柔治愈",
+          "Tsundere / 傲娇",
+          "Genki / 元气",
+          "Airhead / 天然呆",
+          "Kuudere / 三无",
+          "Yandere / 病娇"
+        ]
       },
       {
         "key": "maxFps",
-        "title": "渲染帧率上限 (FPS)",
-        "description": "限制 Live2D 骨骼与画面刷新率（默认 30 FPS 更省显卡，60 FPS 更丝滑）。",
+        "title": "Max Render FPS / 渲染帧率上限 (FPS)",
+        "description": "Caps Live2D animation frame rate (30 FPS saves GPU, 60 FPS is smoother). 限制 Live2D 渲染帧率（默认 30 FPS 更省显卡，60 FPS 更丝滑）。",
         "type": "integer",
         "default": 30,
         "enum": [30, 60]
       },
       {
         "key": "enableSing",
-        "title": "思考时进入工作/唱歌动画",
-        "description": "开启后，当任务连续思考达到设定秒数且当前模型自带 Working 动作组（如 ds-h-v3）时自动切入循环与同步歌词。",
+        "title": "Working / Singing Loop While Thinking / 思考时进入工作/唱歌动画",
+        "description": "Switches into the Working singing loop and synced lyrics after thinking for the configured delay (when supported by the model, e.g. ds-h-v3). 思考满设定秒数且模型自带 Working 动作组时自动进入循环与同步歌词。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "singDelaySec",
-        "title": "思考入唱等待秒数",
-        "description": "进入思考状态多少秒后切入 Working 循环（设为 0 则一思考立即切入）。",
+        "title": "Delay Before Singing (sec) / 思考入唱等待秒数",
+        "description": "Seconds in thinking state before switching to the Working loop (0 = immediate). 进入思考状态多少秒后切入 Working 循环（0 为立即切入）。",
         "type": "integer",
         "default": 15,
         "minimum": 0,
@@ -109,17 +116,17 @@
       },
       {
         "key": "badgeVisibility",
-        "title": "脚边状态角标",
-        "description": "控制角色脚边黑底状态胶囊的显示方式（默认隐藏，避免遮挡模型脚部）。",
+        "title": "Foot Status Badge / 脚边状态角标",
+        "description": "Controls the compact status pill near the character's feet (hidden by default). 控制角色脚边黑底状态胶囊的显示方式（默认隐藏）。",
         "type": "string",
         "default": "off",
         "enum": ["off", "hover", "always"],
-        "enumLabels": ["隐藏", "悬停时显示", "始终显示"]
+        "enumLabels": ["Hidden / 隐藏", "On Hover / 悬停时显示", "Always / 始终显示"]
       },
       {
         "key": "downloadMirror",
-        "title": "GitHub HTTPS 下载镜像前缀（可选）",
-        "description": "国内网络拉取 GitHub Release 外壳或模型包较慢时可填写 https:// 加速前缀（留空直连 github.com；所有下载强制仅允许 HTTPS 且严格校验源码内固定的 SHA-256）。",
+        "title": "GitHub HTTPS Download Mirror (Optional) / GitHub HTTPS 下载镜像前缀（可选）",
+        "description": "Optional https:// mirror prefix for downloading the overlay shell or community model packs (leave blank for direct github.com; HTTPS-only and pinned SHA-256 verification remain strictly enforced). 国内拉取较慢时可填 https:// 加速前缀，仍强制校验源码固定 SHA-256。",
         "type": "string",
         "default": "",
         "placeholder": "https://ghfast.top/"
