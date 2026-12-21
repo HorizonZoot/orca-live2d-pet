@@ -22,7 +22,6 @@ export interface PetSettings {
   singDelaySec: number
   badgeVisibility: BadgeVisibility
   customModelPath: string
-  releaseRepo: string
   downloadMirror: string
 }
 
@@ -132,10 +131,6 @@ export class StateMapper {
         : 'off'
     const customModelPath =
       typeof src.customModelPath === 'string' ? src.customModelPath.trim() : ''
-    const releaseRepo =
-      typeof src.releaseRepo === 'string' && src.releaseRepo.trim()
-        ? src.releaseRepo.trim()
-        : DEFAULT_RELEASE_REPO
     const downloadMirror =
       typeof src.downloadMirror === 'string' ? src.downloadMirror.trim() : ''
 
@@ -147,7 +142,6 @@ export class StateMapper {
       singDelaySec,
       badgeVisibility,
       customModelPath,
-      releaseRepo,
       downloadMirror
     }
   }

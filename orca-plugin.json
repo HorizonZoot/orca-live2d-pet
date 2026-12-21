@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "live2d-pet",
   "name": "Live2D Pet",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Orca desktop Live2D companion plugin adapted from ccgui-plugin-live2d-pets: mirrors workspace & session agent states in a transparent click-through overlay, with proximity gaze tracking, tap interactions, 6 personas, and built-in/one-click downloadable models.",
   "icon": "assets/icon.png",
   "cover": {
@@ -117,17 +117,9 @@
         "enumLabels": ["隐藏", "悬停时显示", "始终显示"]
       },
       {
-        "key": "releaseRepo",
-        "title": "悬浮窗外壳仓库 (Owner/Repo)",
-        "description": "用于首次一键下载透明悬浮窗外壳 (orca-live2d-pet-shell.exe) 的 GitHub 仓库标识。",
-        "type": "string",
-        "default": "HorizonZoot/orca-live2d-pet",
-        "placeholder": "HorizonZoot/orca-live2d-pet"
-      },
-      {
         "key": "downloadMirror",
-        "title": "GitHub 下载镜像前缀（可选）",
-        "description": "国内网络拉取 GitHub Release 外壳或模型包较慢时可填写加速前缀（留空直连 github.com）。",
+        "title": "GitHub HTTPS 下载镜像前缀（可选）",
+        "description": "国内网络拉取 GitHub Release 外壳或模型包较慢时可填写 https:// 加速前缀（留空直连 github.com；所有下载强制仅允许 HTTPS 且严格校验源码内固定的 SHA-256）。",
         "type": "string",
         "default": "",
         "placeholder": "https://ghfast.top/"

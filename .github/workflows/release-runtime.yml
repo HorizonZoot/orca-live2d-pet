@@ -3,7 +3,7 @@ name: Release Overlay Shell
 on:
   push:
     tags:
-      - 'v*'
+      - 'shell-v*'
   workflow_dispatch:
 
 permissions:

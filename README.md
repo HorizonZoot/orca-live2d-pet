@@ -81,11 +81,40 @@ orca plugin dev load .
 
 ## 目录结构
 
-- `orca-plugin.json`：Orca Manifest v2 插件清单（位于仓库根目录）
+- `orca-plugin.json`：Orca Manifest v2 插件清单（位于仓库根目录，含插件图标与封面预览）
+- `assets/`：Orca 插件市场展示用静态预览图（`icon.png` / `cover.jpg`）
 - `src/`：TypeScript `trusted-worker` 插件控制器、工作区/会话注册表与外壳/模型按需自举模块
 - `web/`：WebView2 前端舞台、Cubism 5.3 R5 Web 运行时、近场视线跟随、动作编导与极简右键菜单
 - `shell/`：Rust (`tao` + `wry` + `windows-rs`) 透明置顶悬浮窗外壳源码
-- `.github/workflows/release-runtime.yml`：推送 `v*` Tag 时自动编译打包仅含外壳的 `orca-live2d-pet-shell-win-x64.zip`（~1 MB）及 `.sha256` 到 GitHub Releases
+- `.github/workflows/release-runtime.yml`：推送独立 `shell-v*` Tag 时编译打包仅含外壳的 `orca-live2d-pet-shell-win-x64.zip`（~1 MB）及 `.sha256` 到不可变 GitHub Release（随后再将其固定 SHA-256 写入 `src/bootstrap-manager.ts` 后发布插件 semver Tag）
+
+---
+
+## 安全校验、本地访问与隐私披露（Security & Privacy Disclosures）
+
+为确保透明度与可审计性，本插件在 Windows 上的所有下载校验、系统接口调用与本地数据存取均遵循以下约束：
+
+1. **HTTPS 强制传输 + 源码硬编码 SHA-256（Fail-Closed）**
+   - 悬浮窗外壳不会在插件启动时静默下载，仅在用户主动点击状态栏入口或运行安装命令后触发。
+   - 所有网络下载（包括每一次 HTTP 重定向及用户可选填写的 `downloadMirror`）均强制仅允许 `https://`，拒绝任何明文 `http://` 降级。
+   - 悬浮窗外壳固定指向不可变 Release Tag（当前为 `HorizonZoot/orca-live2d-pet@v0.1.1`），并在 `src/bootstrap-manager.ts` 中硬编码校验 ZIP 压缩包与解压后 `orca-live2d-pet-shell.exe` 的双重 SHA-256；4 款可选社区模型包同样在源码中硬编码固定 SHA-256，校验失败或缺失即中止（Fail-Closed），绝不跳过。
+   - 所有 ZIP 包在调用 `tar.exe` 解压前均先解析 Central Directory，拒绝路径穿越（`..`）、绝对路径、盘符及符号链接（symlink），解压后再次验证无符号链接。
+
+2. **Orca 内部视图状态文件只读访问（本地）**
+   - Windows 原生外壳以**本地只读**方式轮询 `%APPDATA%\orca\orca-profile-index.json` 与 `profiles/<id>/active-view.json`（仅在文件 `mtime` 变更时读取数十字节 JSON），用于判断当前是否处于 Orca 工作区视图（`activeView === "terminal"`），从而在用户切入设置、插件中心、技能、自动化等非工作区页面时自动隐藏悬浮窗并暂停渲染。
+   - 所有读取均仅限本机内存判断，不修改任何 Orca 内部文件，不采集或外传任何数据；待未来 Orca Host API 暴露顶层视图焦点状态后将直接迁移至官方 API。
+
+3. **Windows 低级鼠标钩子（`WH_MOUSE_LL`）**
+   - 原生悬浮窗在可见期间安装 Windows 全局低级鼠标钩子 `WH_MOUSE_LL`（见 `shell/src/mouse_hook.rs`），仅用于在不抢夺 Orca 窗口焦点的前提下实现两项交互：光标悬停在角色实体上时响应 `Ctrl + 滚轮` 缩放，以及右键菜单打开时点击窗外任意位置自动收起菜单。
+   - 钩子不记录、不持久化、不外传任何键盘或鼠标事件；悬浮窗退出时投递 `WM_QUIT` 销毁线程并立即卸载钩子。
+
+4. **外部数据目录与卸载清理**
+   - 下载的悬浮窗外壳可执行文件、可选社区模型包及窗口位置/锁定偏好均保存在插件源码目录之外的独立数据目录：
+     `%APPDATA%\orca\plugin-data\live2d-pet\`（包含 `bin/`、`models/`、`runtime/`）。
+   - 卸载插件后如需彻底清理所有下载的外壳、模型与本地缓存，执行以下命令删除该目录即可：
+     ```powershell
+     Remove-Item -Recurse -Force "$env:APPDATA\orca\plugin-data\live2d-pet"
+     ```
 
 ---
 

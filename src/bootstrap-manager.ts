@@ -4,6 +4,7 @@ import {
   copyFileSync,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -12,9 +13,8 @@ import {
   statSync
 } from 'node:fs'
 import { get as httpsGet } from 'node:https'
-import { get as httpGet } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import {
   DEFAULT_RELEASE_REPO,
   UPSTREAM_MODELS_REPO,
@@ -41,14 +41,23 @@ export interface DownloadableModelPack {
   folderName: string
   entryFile: string
   zipUrl: string
-  sha256Url?: string
+  sha256: string
 }
 
-const SHELL_BUNDLE_FILENAME = 'orca-live2d-pet-shell-win-x64.zip'
-const SHELL_BUNDLE_SHA256_FILENAME = 'orca-live2d-pet-shell-win-x64.zip.sha256'
-const LEGACY_BUNDLE_FILENAME = 'live2d-pet-runtime-win-x64.zip'
-const LEGACY_BUNDLE_SHA256_FILENAME = 'live2d-pet-runtime-win-x64.zip.sha256'
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+
+/**
+ * Immutable pinned overlay shell release & dual SHA-256 digests (archive + extracted executable).
+ * Publish any new native shell binary under an immutable `shell-v*` (or version) tag first, then
+ * commit its verified digests here before tagging the plugin release.
+ */
+const PINNED_SHELL_RELEASE = Object.freeze({
+  repo: DEFAULT_RELEASE_REPO,
+  tag: 'v0.1.1',
+  archiveFile: 'orca-live2d-pet-shell-win-x64.zip',
+  archiveSha256: '45c5ecc14a6f3b7d46c8ee0ed2b43372718f965b5f51c8f1b8e8cca755e2f106',
+  executableSha256: '6cb7b11bec6c18adb9822fc2288985137840e7cfea64b8d249b36f7d0aa22119'
+})
 
 const CDN_SAMPLE_MODELS: Readonly<Record<string, string>> = {
   hiyori:
@@ -67,7 +76,7 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
     folderName: 'ds-h-v3',
     entryFile: 'ds-h-v3.model3.json',
     zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.zip`,
-    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-ds-h-v3-20261018/ds-h-v3-runtime.sha256`
+    sha256: '866fb58848f2b01e80bc6d676f7b79b0a3e93f6576e90c3267dbd6b4f57c5420'
   },
   'gpt-little': {
     id: 'gpt-little',
@@ -75,7 +84,7 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
     folderName: 'gpt-little',
     entryFile: 'gpt-little.model3.json',
     zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gpt-little-20261130/gpt-little-runtime.zip`,
-    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gpt-little-20261130/gpt-little-runtime.sha256`
+    sha256: '5c3c7650c020ca09010a5ba0a1fd1fcc35c8e1e097e440a3067f9ea10f739a04'
   },
   'gemini-little': {
     id: 'gemini-little',
@@ -83,7 +92,7 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
     folderName: 'gemini-little',
     entryFile: 'gemini-little.model3.json',
     zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gemini-little-20261130/gemini-little-runtime.zip`,
-    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gemini-little-20261130/gemini-little-runtime.sha256`
+    sha256: '2e5b02424eb09cc779fcaf20dbbae50b9d01b7995152928931616bfee08ec06'
   },
   'claude-little': {
     id: 'claude-little',
@@ -91,7 +100,7 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
     folderName: 'claude-little',
     entryFile: 'claude-little.model3.json',
     zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-claude-little-20261130/claude-little-runtime.zip`,
-    sha256Url: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-claude-little-20261130/claude-little-runtime.sha256`
+    sha256: 'c050cd1ff93e28c396da6f489488dfc2a3813b254c8ce528c343874f0a381f4e'
   }
 }
 
@@ -99,6 +108,13 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
  * Manages `%APPDATA%/orca/plugin-data/live2d-pet`, native overlay shell bootstrap,
  * built-in Live2D official CDN samples, and one-click on-demand download & deployment
  * of upstream community model packs (`ds-h-v3`, `gpt-little`, `gemini-little`, `claude-little`).
+ *
+ * Security guarantees:
+ * - All network fetches (including every HTTP redirect and optional `downloadMirror`) are HTTPS-only.
+ * - Both the native shell archive/executable and every downloadable model pack are verified
+ *   fail-closed against SHA-256 digests hardcoded in this committed plugin source.
+ * - ZIP archives are inspected for path traversal, absolute paths, drive letters, and symlinks
+ *   prior to extraction and verified symlink-free after extraction.
  */
 export class RuntimeBootstrapManager {
   readonly pluginRoot: string
@@ -165,16 +181,31 @@ export class RuntimeBootstrapManager {
     }
   }
 
+  private pinnedShellExePath(): string {
+    return join(this.binDir, `orca-live2d-pet-shell-${PINNED_SHELL_RELEASE.tag}.exe`)
+  }
+
   resolveShellExecutable(): string | null {
-    const candidates = [
+    const devCandidates = [
       join(this.pluginRoot, 'shell', 'target', 'release', 'orca-live2d-pet-shell.exe'),
-      join(this.pluginRoot, 'shell', 'target', 'debug', 'orca-live2d-pet-shell.exe'),
-      join(this.binDir, `orca-live2d-pet-shell-v${this.pluginVersion}.exe`),
-      join(this.binDir, 'orca-live2d-pet-shell.exe')
+      join(this.pluginRoot, 'shell', 'target', 'debug', 'orca-live2d-pet-shell.exe')
     ]
-    for (const exe of candidates) {
+    for (const exe of devCandidates) {
       if (existsSync(exe)) return exe
     }
+
+    const pinnedExe = this.pinnedShellExePath()
+    if (existsSync(pinnedExe)) {
+      try {
+        if (RuntimeBootstrapManager.computeSha256(pinnedExe) === PINNED_SHELL_RELEASE.executableSha256) {
+          return pinnedExe
+        }
+        this.log(`pinned shell binary at ${pinnedExe} failed SHA-256 check; re-download required`)
+      } catch (err) {
+        this.log(`failed reading pinned shell binary: ${String(err)}`)
+      }
+    }
+
     return null
   }
 
@@ -212,7 +243,7 @@ export class RuntimeBootstrapManager {
     const trimmedCustom = settings.customModelPath.trim()
 
     if (preset === 'custom' && trimmedCustom) {
-      if (/^https?:\/\//i.test(trimmedCustom)) {
+      if (/^https:\/\//i.test(trimmedCustom)) {
         return {
           modelId: 'custom',
           modelUrl: trimmedCustom,
@@ -288,11 +319,26 @@ export class RuntimeBootstrapManager {
     return this.activeTaskLabel
   }
 
+  private static assertHttpsUrl(rawUrl: string, context: string): string {
+    let parsed: URL
+    try {
+      parsed = new URL(rawUrl)
+    } catch {
+      throw new Error(`Invalid URL for ${context}: ${rawUrl}`)
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`Only https:// URLs are permitted for ${context} (got ${parsed.protocol})`)
+    }
+    return parsed.toString()
+  }
+
   private static applyMirror(url: string, mirrorPrefix: string): string {
+    const safeUrl = RuntimeBootstrapManager.assertHttpsUrl(url, 'download target')
     const trimmed = mirrorPrefix.trim()
-    if (!trimmed) return url
-    const normalized = trimmed.endsWith('/') ? trimmed : `${trimmed}/`
-    return `${normalized}${url}`
+    if (!trimmed) return safeUrl
+    const safeMirror = RuntimeBootstrapManager.assertHttpsUrl(trimmed, 'downloadMirror')
+    const normalized = safeMirror.endsWith('/') ? safeMirror : `${safeMirror}/`
+    return RuntimeBootstrapManager.assertHttpsUrl(`${normalized}${safeUrl}`, 'mirrored download target')
   }
 
   private static computeSha256(filePath: string): string {
@@ -300,9 +346,110 @@ export class RuntimeBootstrapManager {
     return createHash('sha256').update(bytes).digest('hex').toLowerCase()
   }
 
-  private static parseSha256Text(raw: string): string | null {
-    const match = raw.trim().match(/\b([0-9a-fA-F]{64})\b/)
-    return match ? match[1].toLowerCase() : null
+  private static assertPinnedSha256(filePath: string, expectedSha256: string, label: string): void {
+    const expected = expectedSha256.trim().toLowerCase()
+    if (!SHA256_HEX_RE.test(expected)) {
+      throw new Error(`Invalid pinned SHA-256 configuration for ${label}`)
+    }
+    const actual = RuntimeBootstrapManager.computeSha256(filePath)
+    if (actual !== expected) {
+      throw new Error(`SHA-256 mismatch for ${label}: expected ${expected}, got ${actual}`)
+    }
+  }
+
+  /**
+   * Inspects a ZIP archive's Central Directory prior to extraction to fail closed on
+   * path traversal (`..`), absolute paths, Windows drive letters / ADS colons, null bytes,
+   * ZIP64 unsupported structures, or Unix symbolic link entries (`0o120000`).
+   */
+  static assertSafeZipArchive(zipPath: string, extractDir: string): void {
+    const buf = readFileSync(zipPath)
+    if (buf.length < 22) {
+      throw new Error('Archive is truncated or not a valid ZIP file')
+    }
+
+    const minEocdOffset = Math.max(0, buf.length - 65557)
+    let eocdOffset = -1
+    for (let i = buf.length - 22; i >= minEocdOffset; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = buf.readUInt16LE(i + 20)
+        if (i + 22 + commentLen === buf.length) {
+          eocdOffset = i
+          break
+        }
+      }
+    }
+    if (eocdOffset < 0) {
+      throw new Error('Invalid ZIP archive: End of Central Directory record not found')
+    }
+
+    const entryCount = buf.readUInt16LE(eocdOffset + 10)
+    const cdSize = buf.readUInt32LE(eocdOffset + 12)
+    const cdOffset = buf.readUInt32LE(eocdOffset + 16)
+    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error('ZIP64 archives are not supported')
+    }
+    if (cdOffset + cdSize > eocdOffset) {
+      throw new Error('Invalid ZIP archive: Central Directory bounds exceed file size')
+    }
+
+    const baseRoot = resolve(extractDir)
+    const basePrefix = baseRoot.endsWith(sep) ? baseRoot : `${baseRoot}${sep}`
+    let pos = cdOffset
+    for (let idx = 0; idx < entryCount; idx++) {
+      if (pos + 46 > cdOffset + cdSize || buf.readUInt32LE(pos) !== 0x02014b50) {
+        throw new Error('Invalid ZIP archive: malformed Central Directory header')
+      }
+      const nameLen = buf.readUInt16LE(pos + 28)
+      const extraLen = buf.readUInt16LE(pos + 30)
+      const commentLen = buf.readUInt16LE(pos + 32)
+      const extAttr = buf.readUInt32LE(pos + 38)
+      const unixMode = (extAttr >>> 16) & 0o170000
+      if (unixMode === 0o120000) {
+        throw new Error('Refusing ZIP archive containing a symbolic link entry')
+      }
+
+      const nameStart = pos + 46
+      const nameEnd = nameStart + nameLen
+      if (nameEnd > cdOffset + cdSize) {
+        throw new Error('Invalid ZIP archive: entry filename exceeds Central Directory')
+      }
+      const entryName = buf.subarray(nameStart, nameEnd).toString('utf8')
+      if (
+        !entryName ||
+        entryName.includes('\0') ||
+        entryName.startsWith('/') ||
+        entryName.startsWith('\\') ||
+        entryName.includes(':')
+      ) {
+        throw new Error(`Refusing unsafe ZIP entry path: "${entryName}"`)
+      }
+
+      const segments = entryName.split(/[\\/]+/).filter(Boolean)
+      if (segments.some((seg) => seg === '..')) {
+        throw new Error(`Refusing ZIP entry with parent traversal: "${entryName}"`)
+      }
+
+      const resolvedTarget = resolve(baseRoot, ...segments)
+      if (resolvedTarget !== baseRoot && !resolvedTarget.startsWith(basePrefix)) {
+        throw new Error(`Refusing ZIP entry escaping extraction root: "${entryName}"`)
+      }
+
+      pos = nameEnd + extraLen + commentLen
+    }
+  }
+
+  private static assertNoSymlinksRecursive(dir: string): void {
+    for (const name of readdirSync(dir)) {
+      const fullPath = join(dir, name)
+      const st = lstatSync(fullPath)
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing extracted symbolic link: ${fullPath}`)
+      }
+      if (st.isDirectory()) {
+        RuntimeBootstrapManager.assertNoSymlinksRecursive(fullPath)
+      }
+    }
   }
 
   private static copyDirectoryRecursive(fromDir: string, toDir: string): void {
@@ -310,7 +457,11 @@ export class RuntimeBootstrapManager {
     for (const name of readdirSync(fromDir)) {
       const src = join(fromDir, name)
       const dst = join(toDir, name)
-      if (statSync(src).isDirectory()) {
+      const st = lstatSync(src)
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symbolic link while deploying files: ${src}`)
+      }
+      if (st.isDirectory()) {
         RuntimeBootstrapManager.copyDirectoryRecursive(src, dst)
       } else {
         copyFileSync(src, dst)
@@ -326,7 +477,7 @@ export class RuntimeBootstrapManager {
     }
     for (const name of entries) {
       const child = join(rootDir, name)
-      if (statSync(child).isDirectory()) {
+      if (lstatSync(child).isDirectory()) {
         const found = RuntimeBootstrapManager.findDirectoryContainingModelJson(child, depth + 1)
         if (found) return found
       }
@@ -335,17 +486,23 @@ export class RuntimeBootstrapManager {
   }
 
   private static downloadToFile(
-    url: string,
+    rawUrl: string,
     destPath: string,
     onPercent?: (pct: number) => void,
     redirectDepth = 0
   ): Promise<void> {
     if (redirectDepth > 6) {
-      return Promise.reject(new Error('Too many HTTP redirects while downloading asset'))
+      return Promise.reject(new Error('Too many HTTPS redirects while downloading asset'))
     }
-    return new Promise((resolve, reject) => {
-      const getter = url.startsWith('http://') ? httpGet : httpsGet
-      const req = getter(
+    let url: string
+    try {
+      url = RuntimeBootstrapManager.assertHttpsUrl(rawUrl, 'asset download')
+    } catch (err) {
+      return Promise.reject(err)
+    }
+
+    return new Promise((resolvePromise, reject) => {
+      const req = httpsGet(
         url,
         {
           headers: {
@@ -356,18 +513,25 @@ export class RuntimeBootstrapManager {
           const code = res.statusCode ?? 0
           if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
             res.resume()
-            const redirected = new URL(res.headers.location, url).toString()
+            let redirected: string
+            try {
+              const resolved = new URL(res.headers.location, url).toString()
+              redirected = RuntimeBootstrapManager.assertHttpsUrl(resolved, 'redirect target')
+            } catch (err) {
+              reject(err)
+              return
+            }
             RuntimeBootstrapManager.downloadToFile(
               redirected,
               destPath,
               onPercent,
               redirectDepth + 1
-            ).then(resolve, reject)
+            ).then(resolvePromise, reject)
             return
           }
           if (code < 200 || code >= 300) {
             res.resume()
-            reject(new Error(`HTTP ${code} for ${url}`))
+            reject(new Error(`HTTPS ${code} for ${url}`))
             return
           }
           const total = Number(res.headers['content-length'] ?? 0)
@@ -387,7 +551,7 @@ export class RuntimeBootstrapManager {
           })
           res.pipe(out)
           out.on('finish', () => {
-            out.close(() => resolve())
+            out.close(() => resolvePromise())
           })
           out.on('error', (err) => {
             try {
@@ -404,8 +568,9 @@ export class RuntimeBootstrapManager {
     })
   }
 
-  private static extractZipArchive(zipPath: string, extractDir: string): Promise<void> {
-    return new Promise((resolve, reject) => {
+  private static extractZipArchiveSafe(zipPath: string, extractDir: string): Promise<void> {
+    RuntimeBootstrapManager.assertSafeZipArchive(zipPath, extractDir)
+    return new Promise((resolvePromise, reject) => {
       mkdirSync(extractDir, { recursive: true })
       const proc = spawn('tar.exe', ['-xf', zipPath, '-C', extractDir], {
         stdio: ['ignore', 'ignore', 'pipe'],
@@ -417,8 +582,16 @@ export class RuntimeBootstrapManager {
       })
       proc.on('error', (err) => reject(err))
       proc.on('exit', (code) => {
-        if (code === 0) resolve()
-        else reject(new Error(`Archive extraction failed (exit ${String(code)}): ${stderr.trim()}`))
+        if (code !== 0) {
+          reject(new Error(`Archive extraction failed (exit ${String(code)}): ${stderr.trim()}`))
+          return
+        }
+        try {
+          RuntimeBootstrapManager.assertNoSymlinksRecursive(extractDir)
+          resolvePromise()
+        } catch (err) {
+          reject(err)
+        }
       })
     })
   }
@@ -437,11 +610,10 @@ export class RuntimeBootstrapManager {
   }
 
   /**
-   * Downloads, SHA-256 verifies, and installs the native Win32/WebView2 overlay shell binary
-   * (`orca-live2d-pet-shell-win-x64.zip`, ~1 MB) from the configured GitHub Release.
+   * Downloads, verifies against hardcoded SHA-256 digests (both ZIP and EXE), safely extracts,
+   * and installs the pinned native Win32/WebView2 overlay shell binary (~1 MB) over HTTPS only.
    */
   async bootstrapShellFromRelease(
-    releaseRepo: string,
     mirrorPrefix: string,
     onProgress: (progress: BootstrapProgress) => void
   ): Promise<void> {
@@ -449,61 +621,32 @@ export class RuntimeBootstrapManager {
       throw new Error('Live2D native transparent overlay currently supports Windows 10/11 only.')
     }
 
-    const repo = REPO_RE.test(releaseRepo.trim()) ? releaseRepo.trim() : DEFAULT_RELEASE_REPO
-    const tag = `v${this.pluginVersion}`
-    const baseReleaseUrl = `https://github.com/${repo}/releases/download/${tag}`
+    const canonicalZipUrl = `https://github.com/${PINNED_SHELL_RELEASE.repo}/releases/download/${PINNED_SHELL_RELEASE.tag}/${PINNED_SHELL_RELEASE.archiveFile}`
+    const zipUrl = RuntimeBootstrapManager.applyMirror(canonicalZipUrl, mirrorPrefix)
 
     return this.runExclusiveTask('安装悬浮窗外壳', async () => {
       const stagingDir = join(this.dataRoot, `staging-shell-${Date.now()}`)
-      const zipPath = join(stagingDir, SHELL_BUNDLE_FILENAME)
-      const shaPath = join(stagingDir, SHELL_BUNDLE_SHA256_FILENAME)
+      const zipPath = join(stagingDir, PINNED_SHELL_RELEASE.archiveFile)
       const unpackDir = join(stagingDir, 'unpacked')
 
       try {
         mkdirSync(stagingDir, { recursive: true })
         onProgress({ phase: 'downloading', label: '0%', percent: 0 })
 
-        // Try current shell-only artifact name first; fall back to legacy combined bundle name if present.
-        let zipUrl = RuntimeBootstrapManager.applyMirror(
-          `${baseReleaseUrl}/${SHELL_BUNDLE_FILENAME}`,
-          mirrorPrefix
-        )
-        let shaUrl = RuntimeBootstrapManager.applyMirror(
-          `${baseReleaseUrl}/${SHELL_BUNDLE_SHA256_FILENAME}`,
-          mirrorPrefix
-        )
-        try {
-          await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
-        } catch {
-          zipUrl = RuntimeBootstrapManager.applyMirror(
-            `${baseReleaseUrl}/${LEGACY_BUNDLE_FILENAME}`,
-            mirrorPrefix
-          )
-          shaUrl = RuntimeBootstrapManager.applyMirror(
-            `${baseReleaseUrl}/${LEGACY_BUNDLE_SHA256_FILENAME}`,
-            mirrorPrefix
-          )
-          await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
-        }
-
-        const expectedSha = RuntimeBootstrapManager.parseSha256Text(readFileSync(shaPath, 'utf8'))
-        if (!expectedSha) {
-          throw new Error(`Invalid SHA-256 checksum manifest at ${shaUrl}`)
-        }
-
-        this.log(`downloading overlay shell from ${zipUrl}`)
+        this.log(`downloading pinned overlay shell (${PINNED_SHELL_RELEASE.tag}) from ${zipUrl}`)
         await RuntimeBootstrapManager.downloadToFile(zipUrl, zipPath, (pct) => {
           onProgress({ phase: 'downloading', label: `${pct}%`, percent: pct })
         })
 
         onProgress({ phase: 'verifying', label: '校验 SHA-256' })
-        const actualSha = RuntimeBootstrapManager.computeSha256(zipPath)
-        if (actualSha !== expectedSha) {
-          throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`)
-        }
+        RuntimeBootstrapManager.assertPinnedSha256(
+          zipPath,
+          PINNED_SHELL_RELEASE.archiveSha256,
+          PINNED_SHELL_RELEASE.archiveFile
+        )
 
-        onProgress({ phase: 'extracting', label: '解压外壳' })
-        await RuntimeBootstrapManager.extractZipArchive(zipPath, unpackDir)
+        onProgress({ phase: 'extracting', label: '安全解压外壳' })
+        await RuntimeBootstrapManager.extractZipArchiveSafe(zipPath, unpackDir)
 
         const unpackedShell = join(unpackDir, 'bin', 'orca-live2d-pet-shell.exe')
         const flatShell = join(unpackDir, 'orca-live2d-pet-shell.exe')
@@ -516,7 +659,13 @@ export class RuntimeBootstrapManager {
           throw new Error('Release archive did not contain orca-live2d-pet-shell.exe')
         }
 
-        const targetShell = join(this.binDir, `orca-live2d-pet-shell-v${this.pluginVersion}.exe`)
+        RuntimeBootstrapManager.assertPinnedSha256(
+          shellSource,
+          PINNED_SHELL_RELEASE.executableSha256,
+          'orca-live2d-pet-shell.exe'
+        )
+
+        const targetShell = this.pinnedShellExePath()
         const tmpShell = `${targetShell}.tmp`
         copyFileSync(shellSource, tmpShell)
         try {
@@ -537,8 +686,9 @@ export class RuntimeBootstrapManager {
   }
 
   /**
-   * Downloads, SHA-256 verifies, and deploys an upstream community model pack
-   * (`ds-h-v3`, `gpt-little`, `gemini-little`, `claude-little`) into `%APPDATA%/.../models/<id>`.
+   * Downloads, verifies fail-closed against hardcoded SHA-256 digests, safely extracts,
+   * and deploys an upstream community model pack (`ds-h-v3`, `gpt-little`, `gemini-little`,
+   * `claude-little`) into `%APPDATA%/orca/plugin-data/live2d-pet/models/<id>` over HTTPS only.
    */
   async installModelPack(
     presetId: ModelPresetId,
@@ -550,43 +700,27 @@ export class RuntimeBootstrapManager {
       throw new Error(`Model preset "${presetId}" does not require a pack download.`)
     }
 
+    const zipUrl = RuntimeBootstrapManager.applyMirror(pack.zipUrl, mirrorPrefix)
+
     await this.runExclusiveTask(`部署模型 ${pack.displayName}`, async () => {
       const stagingDir = join(this.dataRoot, `staging-model-${pack.id}-${Date.now()}`)
       const zipPath = join(stagingDir, `${pack.id}.zip`)
-      const shaPath = join(stagingDir, `${pack.id}.sha256`)
       const unpackDir = join(stagingDir, 'unpacked')
 
       try {
         mkdirSync(stagingDir, { recursive: true })
-        const zipUrl = RuntimeBootstrapManager.applyMirror(pack.zipUrl, mirrorPrefix)
-        this.log(`downloading model pack ${pack.id} from ${zipUrl}`)
+        this.log(`downloading pinned model pack ${pack.id} from ${zipUrl}`)
         onProgress({ phase: 'downloading', label: '0%', percent: 0 })
-
-        let expectedSha: string | null = null
-        if (pack.sha256Url) {
-          const shaUrl = RuntimeBootstrapManager.applyMirror(pack.sha256Url, mirrorPrefix)
-          try {
-            await RuntimeBootstrapManager.downloadToFile(shaUrl, shaPath)
-            expectedSha = RuntimeBootstrapManager.parseSha256Text(readFileSync(shaPath, 'utf8'))
-          } catch (err) {
-            this.log(`checksum file unavailable for ${pack.id} (${String(err)}), proceeding with archive verification`)
-          }
-        }
 
         await RuntimeBootstrapManager.downloadToFile(zipUrl, zipPath, (pct) => {
           onProgress({ phase: 'downloading', label: `${pct}%`, percent: pct })
         })
 
-        if (expectedSha) {
-          onProgress({ phase: 'verifying', label: '校验 SHA-256' })
-          const actualSha = RuntimeBootstrapManager.computeSha256(zipPath)
-          if (actualSha !== expectedSha) {
-            throw new Error(`Model SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`)
-          }
-        }
+        onProgress({ phase: 'verifying', label: '校验 SHA-256' })
+        RuntimeBootstrapManager.assertPinnedSha256(zipPath, pack.sha256, `model pack ${pack.id}`)
 
-        onProgress({ phase: 'extracting', label: '部署模型' })
-        await RuntimeBootstrapManager.extractZipArchive(zipPath, unpackDir)
+        onProgress({ phase: 'extracting', label: '安全部署模型' })
+        await RuntimeBootstrapManager.extractZipArchiveSafe(zipPath, unpackDir)
 
         const modelContentDir = RuntimeBootstrapManager.findDirectoryContainingModelJson(unpackDir)
         if (!modelContentDir) {

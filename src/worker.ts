@@ -639,7 +639,6 @@ class Live2DPetController {
     void this.updateStatusBar()
     try {
       await this.bootstrap.bootstrapShellFromRelease(
-        this.settings.releaseRepo,
         this.settings.downloadMirror,
         (progress) => {
           this.bootstrapBadgeLabel = progress.label
