@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "live2d-pet",
   "name": "Live2D Pet",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Transparent click-through Live2D desktop companion for Orca (Windows 10/11), adapted from ccgui-plugin-live2d-pets: mirrors workspace/session agent states with gaze tracking, touch reactions, 6 personas, and built-in/on-demand models (first launch downloads a ~1 MB SHA-256-verified overlay shell via the status bar). 透明穿透 Live2D 桌面伙伴：实时同步工作区/会话状态、近场眼神跟随、点触互动与 6 套人设，首次点击底部状态栏一键下载校验约 1 MB 悬浮窗外壳后即可启用。",
   "icon": "assets/icon.png",
   "cover": {

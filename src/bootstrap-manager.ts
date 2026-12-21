@@ -92,7 +92,7 @@ const DOWNLOADABLE_MODEL_PACKS: Readonly<Record<string, DownloadableModelPack>> 
     folderName: 'gemini-little',
     entryFile: 'gemini-little.model3.json',
     zipUrl: `https://github.com/${UPSTREAM_MODELS_REPO}/releases/download/model-gemini-little-20261130/gemini-little-runtime.zip`,
-    sha256: '2e5b02424eb09cc779fcaf20dbbae50b9d01b7995152928931616bfee08ec06'
+    sha256: '2e5b02424eb09cc779fcaf20dbbae50b9d01b799515292893613e262f76bcd97'
   },
   'claude-little': {
     id: 'claude-little',
