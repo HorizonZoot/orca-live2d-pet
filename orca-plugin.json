@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "live2d-pet",
   "name": "Live2D Pet",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Orca desktop Live2D companion plugin adapted from ccgui-plugin-live2d-pets: mirrors workspace & session agent states in a transparent click-through overlay, with proximity gaze tracking, tap interactions, 6 personas, and built-in/one-click downloadable models.",
   "icon": "assets/icon.png",
   "cover": {
